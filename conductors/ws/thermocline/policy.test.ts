@@ -15,7 +15,8 @@ import {
 	buildUnits,
 	project,
 	planEpoch,
-	updateGraduation,
+	updateGraduation as advanceGraduation,
+	stratumDigestKey,
 	sedimentRuns,
 	emitOps,
 	FOLDABLE_KINDS,
@@ -66,6 +67,10 @@ function stateOf(o: { dwell?: Map<string, number>; graduated?: Set<string>; ever
 		agentTouched: o.agentTouched ?? new Set<string>(),
 		recalledThisEpoch: o.recalledThisEpoch ?? new Set<string>(),
 	};
+}
+
+function updateGraduation(state: ReturnType<typeof stateOf>, v: ConductorView, scores: Map<string, number>, cfg = DEFAULT_CFG) {
+	return advanceGraduation(state, v, new Map([...scores].map(([id, score]) => [id, { score, runId: 1 }])), cfg);
 }
 
 const cap = (v: ConductorView) => Math.min(v.budget, v.contextWindow ?? Infinity);
@@ -277,18 +282,27 @@ test("message-atom snap: a run excludes partial-message clusters at BOTH edges (
 
 // ── DOUBLE GATE ───────────────────────────────────────────────────────────────────────────────
 describe("double-gate graduation", () => {
-	test("a cold + not-recalled folded unit graduates only after K epochs", () => {
-		_order = 0;
-		const v = view([blk({ id: "x", tokens: 3_000, order: 0, folded: true })]);
-		const scores = new Map([["x", 0.02]]);
-		let st = stateOf();
-		for (let i = 1; i <= DEFAULT_CFG.K; i++) {
-			const g = updateGraduation(st, v, scores, DEFAULT_CFG);
-			expect(g.dwell.get("x")).toBe(i);
-			if (i < DEFAULT_CFG.K) expect(g.graduated.has("x")).toBe(false);
-			else expect(g.graduated.has("x")).toBe(true);
-			st = stateOf({ dwell: g.dwell });
+	test("a folded unit needs K distinct cold observations, even when their values are identical", () => {
+		const v = view([blk({ id: "x", order: 0, folded: true })]);
+		let st = advanceGraduation(stateOf(), v, new Map());
+		for (let runId = 1; runId <= DEFAULT_CFG.K; runId++) {
+			const obs = new Map([["x", { score: 0.20, runId }]]);
+			st = advanceGraduation(st, v, obs);
+			expect(st.dwell.get("x")).toBe(runId);
+			expect(st.graduated.has("x")).toBe(runId === DEFAULT_CFG.K);
+			st = advanceGraduation(st, v, obs);
+			expect(st.dwell.get("x")).toBe(runId);
+			expect(st.graduated.has("x")).toBe(runId === DEFAULT_CFG.K);
 		}
+		expect(advanceGraduation(st, v, new Map()).graduated.has("x")).toBe(true);
+	});
+
+	test("heat breaks a cold streak even if another cold observation already replaced it", () => {
+		const v = view([blk({ id: "x", order: 0, folded: true })]);
+		const st = { dwell: new Map([["x", 2]]), consumed: new Map([["x", 2]]) };
+		const g = advanceGraduation(st, v, new Map([["x", { score: 0.20, runId: 4, warmRunId: 3 }]]));
+		expect(g.dwell.get("x")).toBe(1);
+		expect(g.graduated.has("x")).toBe(false);
 	});
 
 	test("gate ②: an agent recall this epoch resets dwell and blocks graduation", () => {
@@ -517,7 +531,7 @@ describe("emitOps", () => {
 
 		const roomy = view(blocks, { budget: 100_000, contextWindow: 100_000, protectedFromIndex: N });
 		const gradRoomy = updateGraduation(st, roomy, scores, DEFAULT_CFG).graduated;
-		const keepOps = emitOps(planEpoch(roomy, scores, st, DEFAULT_CFG, { graduated: gradRoomy }), new Map([["stratum:g0", "holistic run summary"]]), roomy);
+		const keepOps = emitOps(planEpoch(roomy, scores, st, DEFAULT_CFG, { graduated: gradRoomy }), new Map([[stratumDigestKey(["g0", "g4"]), "holistic run summary"]]), roomy);
 		const keepGroup = keepOps.find((o) => o.kind === "group");
 		expect(keepGroup?.kind === "group" && keepGroup.summary).toBe(`${foldTag("g:g0")} holistic run summary`);
 		// The tag encodes the GROUP id, NOT the bare first-member id.

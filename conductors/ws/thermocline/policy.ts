@@ -91,7 +91,7 @@ export const DEFAULT_CFG: Config = {
 	warmWater: 0.8, // conductor: begin preparing the next epoch around here
 	ceilingFrac: 0.2, // Σ stratum tokens may not exceed this fraction of cap
 	coldThreshold: 0.35, // temperature below which a unit counts as cold
-	K: 3, // dwell epochs a unit must stay cold+untouched before it graduates to a stratum
+	K: 3, // distinct cold probe observations, consumed in separate committed epochs
 	minRunUnits: 3, // a run shorter than this stays merely folded, never becomes a stratum
 	minFoldTokens: 200, // a deepen whose savings is below this is not worth a cache slot
 };
@@ -132,6 +132,8 @@ export interface PlanStratum {
 	memberIds: string[];
 	digestKind: "summary" | "drop";
 	summaryTokens: number;
+	/** Already applied summary; preserve its exact bytes unless the ladder merges or drops it. */
+	keptSummary?: string | null;
 }
 
 /** A per-block fold entry the plan renders. */
@@ -139,6 +141,8 @@ export interface PlanFold {
 	unitId: string;
 	ids: string[];
 	tier: "trim" | "digest";
+	/** Keep the exact applied fold body, rather than upgrading or re-rendering it. */
+	kept?: boolean;
 }
 
 export interface Plan {
@@ -167,10 +171,26 @@ export interface Plan {
 /** The dwell/graduation/touch state the caller threads through updateGraduation / planEpoch. */
 export interface ThermoState {
 	dwell: Map<string, number>;
+	consumed?: Map<string, number>;
+	eligible?: Set<string>;
 	graduated?: Set<string>;
 	everWarm?: Set<string>;
 	agentTouched?: Set<string>;
 	recalledThisEpoch?: Set<string>;
+}
+
+export interface TemperatureObservation {
+	score: number;
+	runId: number;
+	/** Sticky even if another probe overwrites the score before an epoch. */
+	warmRunId?: number;
+}
+
+export interface Graduation {
+	dwell: Map<string, number>;
+	consumed: Map<string, number>;
+	eligible: Set<string>;
+	graduated: Set<string>;
 }
 
 /** The project()-shape applied state: disjoint folded ids + strata. */
@@ -291,55 +311,49 @@ export function project(view: ConductorView, applied: Partial<Applied>): number 
 
 // ── graduation: the double gate (pure) ──────────────────────────────────────────────────────
 
-/**
- * Advance the per-unit dwell clocks and report which units are currently GRADUATED (eligible to
- * sink into a stratum). A unit graduates only when BOTH gates hold, sustained for K epochs:
- *
- *   ① probe temperature is cold (< cfg.coldThreshold), re-scored fresh this epoch, AND
- *   ② the agent did NOT recall/unfold it while it sat folded (a behavioral veto).
- *
- * The threshold is K epochs, or 2·K if the unit is in `state.everWarm`. ANY re-warm resets the
- * unit's dwell to 0 and clears graduation. A unit not currently folded also can't graduate.
- *
- * Pure: returns a NEW dwell map and a NEW graduated set; never mutates `state`.
- */
+/** Compute a draft from committed evidence. Missing or already-used scores do not advance dwell. */
 export function updateGraduation(
 	state: ThermoState,
 	view: ConductorView,
-	scores: Map<string, number>,
+	observations: ReadonlyMap<string, TemperatureObservation>,
 	cfg: Config = DEFAULT_CFG,
-): { dwell: Map<string, number>; graduated: Set<string> } {
-	const units = buildUnits(view.blocks);
-	const prevDwell = state.dwell ?? new Map<string, number>();
-	const everWarm = state.everWarm ?? new Set<string>();
+	issuedThrough = 0,
+	invalidatedThrough: ReadonlyMap<string, number> = new Map(),
+): Graduation {
 	const touched = unionSet(state.agentTouched, state.recalledThisEpoch);
-
 	const dwell = new Map<string, number>();
+	const consumed = new Map<string, number>();
+	const eligible = new Set<string>();
 	const graduated = new Set<string>();
 
-	for (const u of units) {
-		const temp = scores.get(u.temperatureKey);
-		const cold = temp !== undefined && temp < cfg.coldThreshold;
-		const folded = isUnitFolded(u); // graduation only progresses while the unit is folded
-		// FIX 8: check ANY member id, not just u.id (the first-block id). The conductor records raw
-		// block ids from state-changed events; a recall of a non-first member (e.g. the tool_result
-		// of a pair) would miss the veto if we only checked u.id.
-		const reWarm = !cold || u.ids.some((id) => touched.has(id)) || u.held;
-
-		if (reWarm || !folded || u.protected) {
-			// Any re-warm (or not-yet-folded / protected) resets the clock and clears graduation.
+	for (const u of buildUnits(view.blocks)) {
+		const obs = observations.get(u.temperatureKey);
+		const last = state.consumed?.get(u.id) ?? 0;
+		// Touches are reported for individual blocks, including a tool pair's non-first member.
+		const reset = u.ids.reduce((latest, id) => Math.max(latest, invalidatedThrough.get(id) ?? 0), 0);
+		const touchedNow = u.ids.some((id) => touched.has(id));
+		if (touchedNow || u.held || u.protected || u.grouped || !isUnitFolded(u)) {
 			dwell.set(u.id, 0);
+			const lostEligibility = state.eligible?.has(u.id);
+			consumed.set(u.id, Math.max(last, reset, lostEligibility ? issuedThrough : 0));
 			continue;
 		}
 
-		// Both gates hold this epoch: advance the dwell clock.
-		const next = (prevDwell.get(u.id) ?? 0) + 1;
+		eligible.add(u.id);
+		const warm = Math.max(obs?.warmRunId ?? 0, obs && obs.score >= cfg.coldThreshold ? obs.runId : 0);
+		let next = reset > last || warm > last ? 0 : (state.dwell.get(u.id) ?? 0);
+		let through = Math.max(last, reset, warm);
+		if (obs && obs.runId > through && obs.score < cfg.coldThreshold) {
+			next++;
+			through = obs.runId;
+		}
 		dwell.set(u.id, next);
-		const need = everWarm.has(u.id) ? 2 * cfg.K : cfg.K;
+		consumed.set(u.id, through);
+		const need = state.everWarm?.has(u.id) || warm > 0 ? 2 * cfg.K : cfg.K;
 		if (next >= need) graduated.add(u.id);
 	}
 
-	return { dwell, graduated };
+	return { dwell, consumed, eligible, graduated };
 }
 
 /** A unit is "folded" for graduation purposes iff EVERY member renders folded in the view. */
@@ -531,6 +545,7 @@ function ageBasedRuns(units: Unit[], view: ConductorView, claimed: Set<string>, 
 export interface PlanOpts {
 	deterministic?: boolean;
 	graduated?: Set<string>;
+	retained?: Pick<Plan, "folds" | "strata">;
 }
 
 /**
@@ -549,7 +564,7 @@ export interface PlanOpts {
 export function planEpoch(
 	view: ConductorView,
 	scores: Map<string, number>,
-	_state: ThermoState,
+	state: ThermoState,
 	cfg: Config = DEFAULT_CFG,
 	opts: PlanOpts = {},
 ): Plan {
@@ -562,21 +577,25 @@ export function planEpoch(
 
 	// 1. Sediment the already-graduated-cold units (graduation was advanced ONCE by the caller and
 	//    handed in via opts.graduated — planEpoch never advances dwell itself) into strata runs.
-	const graduated = opts.graduated ?? new Set<string>();
-	const runs = sedimentRuns(view, scores, graduated, cfg, units);
-
-	const strata: PlanStratum[] = runs.map((r) => ({
-		ids: [r.firstId, r.lastId],
-		unitIds: r.unitIds,
-		memberIds: r.memberIds,
-		digestKind: "summary", // an LLM (or deterministic recap) summary; never DROP at birth
-		summaryTokens: estimateStratumTokens(r, byUnit),
-	}));
-	const claimedByStratum = new Set(strata.flatMap((s) => s.unitIds));
+	const strata: PlanStratum[] = opts.retained?.strata.map((s) => ({ ...s })) ?? [];
+	const retainedMembers = new Set(strata.flatMap((s) => s.memberIds));
+	const claimedByStratum = new Set(units.filter((u) => u.ids.some((id) => retainedMembers.has(id))).map((u) => u.id));
+	const graduated = new Set([...(opts.graduated ?? [])].filter((id) => !claimedByStratum.has(id)));
+	for (const r of sedimentRuns(view, scores, graduated, cfg, units)) {
+		strata.push({
+			ids: [r.firstId, r.lastId], unitIds: r.unitIds, memberIds: r.memberIds,
+			digestKind: "summary", summaryTokens: estimateStratumTokens(r, byUnit),
+		});
+		for (const id of r.unitIds) claimedByStratum.add(id);
+	}
+	const carried = opts.retained?.folds ?? [];
+	const carriedIds = new Set(carried.map((f) => f.unitId));
+	const touches = unionSet(state.agentTouched, state.recalledThisEpoch);
+	const touchedUnits = new Set(units.filter((u) => u.ids.some((id) => touches.has(id))).map((u) => u.id));
 
 	// 2. Eligible deepen candidates, BIGGEST-COLD-FIRST.
 	const cands = units
-		.filter((u) => isEligibleToDeepen(u, scores, cfg) && !claimedByStratum.has(u.id))
+		.filter((u) => isEligibleToDeepen(u, scores, cfg) && !claimedByStratum.has(u.id) && !carriedIds.has(u.id) && !touchedUnits.has(u.id))
 		.filter((u) => savingOf(u) >= cfg.minFoldTokens)
 		.sort(
 			(a, b) =>
@@ -585,8 +604,22 @@ export function planEpoch(
 				a.order - b.order, // older first
 		);
 
-	const folds: PlanFold[] = [];
-	const foldedIds = new Set<string>();
+	const folds = carried.filter((f) => !claimedByStratum.has(f.unitId));
+	const foldedIds = new Set(folds.flatMap((f) => f.ids));
+	const blockById = new Map(view.blocks.map((b) => [b.id, b]));
+	const visibleCost = (run: Run) => run.memberIds.reduce((n, id) => {
+		const b = blockById.get(id)!;
+		return n + (foldedIds.has(id) ? b.foldedTokens : b.tokens);
+	}, 0);
+	const removeMemberFolds = (run: Run) => {
+		const ids = new Set(run.unitIds);
+		for (let i = folds.length - 1; i >= 0; i--) {
+			if (!ids.has(folds[i].unitId)) continue;
+			for (const id of folds[i].ids) foldedIds.delete(id);
+			folds.splice(i, 1);
+		}
+	};
+	const sortStrata = () => strata.sort((a, b) => blockById.get(a.ids[0])!.order - blockById.get(b.ids[0])!.order);
 
 	const applied = (): Applied => ({
 		foldedIds,
@@ -606,6 +639,7 @@ export function planEpoch(
 	}
 
 	// Rung 3: if the deep zone is over its ceiling, MERGE the oldest strata into one coarser stratum.
+	sortStrata();
 	mergeOverCeiling(strata, cap, cfg, byUnit);
 
 	// Rung 3.5 — AGE-BASED LAST-RESORT COMPACTION. Engaged ONLY when still over budget after
@@ -614,24 +648,29 @@ export function planEpoch(
 	if (project(view, applied()) > targetTokens) {
 		const claimedBeforeLastResort = new Set<string>([
 			...claimedByStratum,
-			...folds.flatMap((f) => byUnit.get(f.unitId)?.ids ?? []),
+			...folds.filter((f) => !f.kept).map((f) => f.unitId),
+			...touchedUnits,
 		]);
 		const ageRuns = ageBasedRuns(units, view, claimedBeforeLastResort, cfg);
 		for (const r of ageRuns) {
 			if (project(view, applied()) <= targetTokens) break;
 			const alreadyClaimed = r.unitIds.some((id) => claimedBeforeLastResort.has(id));
 			if (alreadyClaimed) continue;
+			const summaryTokens = estimateStratumTokens(r, byUnit);
+			if (summaryTokens >= visibleCost(r)) continue; // don't replace carried folds with a larger summary
+			removeMemberFolds(r);
 			const stratumEntry: PlanStratum = {
 				ids: [r.firstId, r.lastId],
 				unitIds: r.unitIds,
 				memberIds: r.memberIds,
 				digestKind: "summary",
-				summaryTokens: estimateStratumTokens(r, byUnit),
+				summaryTokens,
 			};
 			strata.push(stratumEntry);
 			for (const uid of r.unitIds) claimedBeforeLastResort.add(uid);
 		}
 		// Re-apply ceiling merge after adding age-based strata.
+		sortStrata();
 		mergeOverCeiling(strata, cap, cfg, byUnit);
 	}
 
@@ -672,14 +711,18 @@ export function planEpoch(
 			// (b) No per-block fold left — force-GROUP the biggest contiguous run of NOT-yet-claimed
 			//     units (≥1 unit, ungraduated OK). ageBasedRuns(minUnits=1) surfaces the non-foldable
 			//     tool-pairs / lone user|tool_call that only a group command can absorb.
-			const forceRuns = ageBasedRuns(units, view, claimed, cfg, 1);
+			// Already-folded blocks count toward savings, but the hard floor can still group them.
+			const groupClaimed = new Set(claimed);
+			for (const f of folds) if (f.kept) groupClaimed.delete(f.unitId);
+			const forceRuns = ageBasedRuns(units, view, groupClaimed, cfg, 1);
 			if (forceRuns.length) {
 				const best = forceRuns[0]; // oldest eligible run → strata stay ordered & disjoint
-				const bestTok = runMemberTokens(best, byUnit);
+				const bestTok = visibleCost(best);
 				const summaryTokens = estimateStratumTokens(best, byUnit);
 				// Recoverable summary preferred; but if a degenerate run's members are ≤ the summary
 				// floor, a summary would not reduce — born a DROP instead so the step still frees members.
 				const reduces = bestTok > summaryTokens;
+				removeMemberFolds(best);
 				strata.push({
 					ids: [best.firstId, best.lastId],
 					unitIds: best.unitIds,
@@ -759,16 +802,6 @@ function biggestForceFoldable(units: Unit[], foldedIds: Set<string>, inStratum: 
 	return best;
 }
 
-/** Σ member tokens of a run (for picking the biggest force-group candidate). */
-function runMemberTokens(run: Run, byUnit: Map<string, Unit>): number {
-	let t = 0;
-	for (const uid of run.unitIds) {
-		const u = byUnit.get(uid);
-		if (u) t += u.tokens;
-	}
-	return t;
-}
-
 /** True iff a unit may be DEEPENED to a per-block fold this epoch. */
 function isEligibleToDeepen(u: Unit, scores: Map<string, number>, cfg: Config): boolean {
 	if (!u.foldable) return false; // pure tool-pairs can only join a stratum, never per-block fold
@@ -817,7 +850,9 @@ function mergeOverCeiling(strata: PlanStratum[], cap: number, cfg: Config, byUni
 	const ceiling = cfg.ceilingFrac * cap;
 	const sumStrata = () => strata.reduce((s, x) => s + x.summaryTokens, 0);
 	while (sumStrata() > ceiling && strata.length > 1) {
-		const [a, b] = [strata[0], strata[1]];
+		const [a, b] = strata;
+		// Never resurrect a dropped stratum by merging it back into a visible summary.
+		if (a.digestKind === "drop" || b.digestKind === "drop") break;
 		const aLastUnit = byUnit.get(a.unitIds[a.unitIds.length - 1]);
 		const bFirstUnit = byUnit.get(b.unitIds[0]);
 		const adjacent =
@@ -897,7 +932,7 @@ export function emitOps(plan: Plan, digests: Map<string, string> | null | undefi
 			continue;
 		}
 		const stratumUnits = s.unitIds.map((id) => byUnit.get(id)).filter(Boolean) as Unit[];
-		ops.push({ kind: "group", ids: [s.ids[0], s.ids[1]], summary: stratumSummary(stratumUnits, s.ids[0], digests) });
+		ops.push({ kind: "group", ids: [s.ids[0], s.ids[1]], summary: s.keptSummary ?? stratumSummary(stratumUnits, s.ids, digests) });
 	}
 
 	return ops;
@@ -923,11 +958,16 @@ export function foldBody(unit: Unit, tier: "trim" | "digest", digests?: Map<stri
  * recall-able, so we prefix the group's recall tag ourselves — `foldTag('g:'+firstId)`, keyed on
  * the engine's group id (`g:${memberIds[0]}`, core/truth.ts → opGroup). `firstId` is a fixed point of
  * the host's message-atom snap (guaranteed by `safeRunFromUnits` during run formation), so the tag
- * keyed here is exactly the code the applied group carries. Keyed by `stratum:<firstId>`.
+ * keyed here is exactly the code the applied group carries.
  */
-export function stratumSummary(stratumUnits: Unit[], firstId: string, digests?: Map<string, string> | null): string {
-	const body = digests?.get(`stratum:${firstId}`) ?? deterministicRecap(stratumUnits);
-	return `${foldTag("g:" + firstId)} ${body}`;
+export function stratumSummary(stratumUnits: Unit[], ids: PlanStratum["ids"], digests?: Map<string, string> | null): string {
+	const body = digests?.get(stratumDigestKey(ids)) ?? deterministicRecap(stratumUnits);
+	return `${foldTag("g:" + ids[0])} ${body}`;
+}
+
+/** A merged stratum must not reuse a digest that only covered its first constituent. */
+export function stratumDigestKey(ids: PlanStratum["ids"]): string {
+	return `stratum:${JSON.stringify(ids)}`;
 }
 
 // ── prompt builders & deterministic fallbacks (compaction-naive style, pure strings) ─────────

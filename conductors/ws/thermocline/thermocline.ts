@@ -10,15 +10,12 @@
 //
 // The double-buffered epoch lifecycle (ADR 0015 §3), mapped onto the new contract:
 //
-//   HOLD      — below warmWater. `holdOrResend` re-derives the desired ops from the committed plan
-//               against the current view and proposes only the DELTA (signature-dedup: an unchanged
-//               desired state produces an empty transaction). No LLM.
+//   HOLD      — leave live overlays unchanged; only restore validated strata not yet applied. No LLM.
 //   PREPARE   — crossing warmWater: `prepareEpoch` plans the next target and fires every L2/L3
 //               `host.complete` in PARALLEL off to the side. A `prepareToken` generation guard
 //               discards a superseded prepare (a newer prepare, an emergency, an agent unfold).
-//   COMMIT    — atomic: reconcile against agent touches during prepare (reconcilePlan), substitute
-//               REAL summary token counts, top up deterministically to ≤ cap, and propose ONE
-//               transaction against the host.
+//   COMMIT    — re-draft from the latest evidence, reconcile touches, substitute real summary costs
+//               and top up to cap. Propose the delta and record evidence only when it is accepted.
 //   EMERGENCY — over the hard cap → a DETERMINISTIC plan (no LLM), proposed immediately.
 //
 // locks: ["human-steering"] ONLY. `agent-unfold` stays UNLOCKED on purpose — the agent's unfold IS
@@ -43,7 +40,7 @@ import type {
 	Op,
 } from "../../../core/conductor/contract";
 import type { ConductorView } from "../../../core/conductor/view";
-import type { Config, Plan, ThermoState, Applied, Unit } from "./policy";
+import type { Config, Plan, ThermoState, Applied, Unit, Graduation, TemperatureObservation } from "./policy";
 import {
 	DEFAULT_CFG,
 	buildUnits,
@@ -54,9 +51,9 @@ import {
 	foldBody,
 	foldableMemberIds,
 	stratumSummary,
+	stratumDigestKey,
 	buildDigestPrompt,
 	buildStratumPrompt,
-	unionSet,
 } from "./policy";
 import { scoreCandidates, tailTextFromView, type Scorer } from "./scorer";
 
@@ -90,11 +87,14 @@ interface Desired {
 	}[];
 }
 
-/** The on-disk persisted shape (deep zone + graduation). */
+/** Dwell and observation versions don't survive a restart; only strata and everWarm do. */
 interface PersistedState {
 	strata: AppliedStratum[];
-	dwell: [string, number][];
 	everWarm: string[];
+}
+
+function emptyGraduation(): Graduation {
+	return { dwell: new Map(), consumed: new Map(), eligible: new Set(), graduated: new Set() };
 }
 
 export interface ThermoclineOptions {
@@ -140,22 +140,21 @@ export class ThermoclineConductor implements Conductor {
 	private appliedStrata: AppliedStratum[] = [];
 	private appliedPlan: Plan | null = null;
 
-	// ── graduation (dwell + everWarm — persisted) ──
-	private grad: { dwell: Map<string, number>; graduated: Set<string>; everWarm: Set<string> } = {
-		dwell: new Map(),
-		graduated: new Set(),
-		everWarm: new Set(),
-	};
+	// ── graduation: committed evidence only; PREPARE works on a draft ──
+	private grad = emptyGraduation();
+	private everWarm = new Set<string>();
+	private invalidatedThrough = new Map<string, number>();
 
 	// ── scoring (from the attention probe) ──
-	private scores = new Map<string, number>();
+	private observations = new Map<string, TemperatureObservation>();
+	private probeRunId = 0;
 	private scoringInFlight = false;
 	private rescoreNeeded = true;
 	private attempted = new Set<string>();
 
 	// ── agent/human touch tracking (resets dwell, vetoes graduation) ──
-	private agentTouched = new Set<string>();
-	private recalledThisEpoch = new Set<string>();
+	private agentTouched = new Map<string, number>();
+	private touchSequence = 0;
 
 	// ── digest cache: key → LLM summary text (survives across epochs) ──
 	private digestCache = new Map<string, string>();
@@ -177,8 +176,6 @@ export class ThermoclineConductor implements Conductor {
 	private tickChain: Promise<void> | null = null;
 
 	// ── per-tick / bookkeeping ──
-	private gradAdvanced = false;
-	private lastView: ConductorView | null = null;
 	private restoredPendingValidation = false;
 	private lastAction: "hold" | "epoch" | "emergency" = "hold";
 	private lastFill = 0;
@@ -207,7 +204,7 @@ export class ThermoclineConductor implements Conductor {
 	attach(host: ConductorHost): void {
 		this.host = host;
 		this.attached = true;
-		this.abort = new AbortController();
+		this.resetEvidence();
 		this.tickChain = null;
 		this.restore();
 		this.off = host.on((e) => this.onEvent(e));
@@ -263,17 +260,22 @@ export class ThermoclineConductor implements Conductor {
 		for (const c of changes) {
 			// gate ②: consume by:"agent" edits — the "recall" what-variant AND agent "unfold".
 			if (c.by === "agent" && (c.what === "recall" || c.what === "unfold") && c.id) {
-				this.agentTouched.add(c.id);
-				this.recalledThisEpoch.add(c.id);
+				this.noteTouch(c.id);
 				sawAgentTouch = true;
-				// An agent UNFOLD (not a read-only recall) forced the block standing-open — it is no
-				// longer our fold, so drop it from the applied set to keep fill/projection honest.
+				// An agent UNFOLD (not a read-only recall) forced the block standing-open.
 				if (c.what === "unfold") this.appliedFolds.delete(c.id);
 			}
 			// humanOverride ids are NOT added here: the view's per-block `held` flag already reflects
 			// them next tick and policy's graduation resets on `held`. Adding them would permanently
 			// poison an id a human merely folded-then-unfolded.
 			if (c.what === "protect") sawProtectChange = true;
+			if (c.by === "agent" && c.what === "ungroup" && c.groupId) {
+				const prior = this.appliedStrata.find((s) => s.groupId === c.groupId);
+				if (!prior) continue;
+				for (const id of prior.memberIds) this.noteTouch(id);
+				sawAgentTouch = true;
+				this.appliedStrata = this.appliedStrata.filter((s) => s !== prior);
+			}
 		}
 		// On ANY agent touch, UNCONDITIONALLY discard an in-flight prepare so the veto can't be missed:
 		// the in-flight prepare's plan is local and may fold the touched unit. Agent unfolds are rare;
@@ -289,18 +291,32 @@ export class ThermoclineConductor implements Conductor {
 		}
 	}
 
-	/** The host state was rebuilt — drop tracked desired state and re-restore from disk. */
-	private onResync(): void {
-		this.appliedFolds.clear();
-		this.appliedStrata = [];
-		this.appliedPlan = null;
-		this.grad = { dwell: new Map(), graduated: new Set(), everWarm: new Set() };
-		this.scores.clear();
-		this.attempted.clear();
-		this.digestCache.clear();
+	private noteTouch(id: string): void {
+		this.agentTouched.set(id, ++this.touchSequence);
+		this.invalidatedThrough.set(id, this.probeRunId);
+	}
+
+	private resetEvidence(): void {
+		this.abort.abort();
+		this.abort = new AbortController();
+		++this.prepareToken;
+		this.preparing = false;
+		this.grad = emptyGraduation();
+		this.invalidatedThrough.clear();
 		this.agentTouched.clear();
-		this.recalledThisEpoch.clear();
-		this.restore();
+		this.observations.clear();
+		this.attempted.clear();
+		this.rescoreNeeded = true;
+		this.scoringInFlight = false;
+	}
+
+	/** Keep only overlays the rebuilt Truth still has; never replay a stale pending plan. */
+	private onResync(): void {
+		this.resetEvidence();
+		this.reconcileAppliedAgainstView();
+		this.appliedPlan = null;
+		this.digestCache.clear();
+		if (!this.appliedStrata.length) this.restore();
 	}
 
 	/** LAST-LINE HARD-CAP guarantee, right before the wire departs to the model. Strictly
@@ -314,11 +330,10 @@ export class ThermoclineConductor implements Conductor {
 	 *  every mutation funnels through `applyDesired`, which reconciles `appliedFolds`/`appliedStrata`
 	 *  from the propose's REAL per-op results (a duplicate/stale op clamps to a no-op, never
 	 *  double-recorded), and `runEmergency` bumps `prepareToken` + clears `preparing` synchronously so
-	 *  a concurrent prepare is discarded. Any residual bookkeeping drift self-heals on the next tick's
-	 *  `holdOrResend`, which re-derives desired-from-plan against the live view. */
+	 *  a concurrent prepare is discarded. Any residual bookkeeping drift is reconciled against
+	 *  the live view before the next decision. */
 	private async onWireDeparting(): Promise<void> {
 		const view = this.materialize();
-		this.lastView = view;
 		// Defense in depth — see `reconcileAppliedAgainstView`: this is another project()-computing
 		// site, and the wire may depart before a protect-triggered tick has had a chance to settle.
 		this.reconcileAppliedAgainstView();
@@ -357,11 +372,9 @@ export class ThermoclineConductor implements Conductor {
 
 	private gradState(): ThermoState {
 		return {
-			dwell: this.grad.dwell,
-			graduated: this.grad.graduated,
-			everWarm: this.grad.everWarm,
-			agentTouched: this.agentTouched,
-			recalledThisEpoch: this.recalledThisEpoch,
+			...this.grad,
+			everWarm: this.everWarm,
+			agentTouched: new Set(this.agentTouched.keys()),
 		};
 	}
 
@@ -419,12 +432,17 @@ export class ThermoclineConductor implements Conductor {
 			const b = this.host.get(id);
 			if (!b || !b.folded) {
 				this.appliedFolds.delete(id);
+				this.invalidatedThrough.set(id, this.probeRunId);
 				changed = true;
 			}
 		}
 		if (this.appliedStrata.length) {
-			const liveGroupIds = new Set(this.host.groups().map((g) => g.id));
-			const kept = this.appliedStrata.filter((s) => s.groupId == null || liveGroupIds.has(s.groupId));
+			const liveGroups = new Map(this.host.groups().map((g) => [g.id, g]));
+			const kept = this.appliedStrata.filter((s) => {
+				if (s.groupId == null) return true; // pending restore
+				const live = liveGroups.get(s.groupId);
+				return live?.folded && sameIdSet(live.memberIds, s.memberIds);
+			});
 			if (kept.length !== this.appliedStrata.length) {
 				this.appliedStrata = kept;
 				changed = true;
@@ -454,8 +472,7 @@ export class ThermoclineConductor implements Conductor {
 
 	private async runTick(): Promise<void> {
 		const view = this.materialize();
-		this.lastView = view;
-		this.gradAdvanced = false;
+		const signal = this.abort.signal;
 
 		this.validateRestoredStrata(view);
 		// See `reconcileAppliedAgainstView` — before every project()/fill read, drop any appliedFolds/
@@ -465,21 +482,14 @@ export class ThermoclineConductor implements Conductor {
 		const cap = capOf(view);
 		let fill = cap > 0 ? project(view, this.appliedForProject()) / cap : 0;
 
-		// everWarm tracks the latest scores on EVERY tick (before any graduation computation), so a
-		// unit that became hot this tick already needs 2K before the graduation decision reads it.
-		const units = buildUnits(view.blocks);
-		for (const u of units) {
-			const temp = this.scores.get(u.temperatureKey);
-			if (temp !== undefined && temp >= this.cfg.coldThreshold) this.grad.everWarm.add(u.id);
-		}
-
-		this.pruneMaps(view, units);
+		this.pruneMaps(view, buildUnits(view.blocks));
 
 		// EMERGENCY: already over budget — deterministic, immediate, no LLM. Awaited so the
 		// re-measure below reads the reconciled applied-state (the async-by-contract propose has
 		// settled), exactly as the pre-migration synchronous propose gave it same-tick.
 		if (fill > 1.0) {
 			await this.runEmergency(view);
+			if (signal.aborted) return;
 			// Re-measure AFTER the emergency compressed. (Refinement over the .mjs port, which used the
 			// stale pre-emergency fill and thus kicked a redundant LLM epoch after every emergency — the
 			// "two cache misses in quick succession" the ADR flagged.) A PREPARE fires below only if the
@@ -502,15 +512,15 @@ export class ThermoclineConductor implements Conductor {
 		// fresh every tick (deterministic, no LLM) and clear the flag the instant it becomes winnable.
 		if (fill >= this.cfg.warmWater && !this.preparing && !this.irreducibleOverflow && this.needNewEpoch(fill)) {
 			this.preparing = true;
-			this.advanceGraduationOnce(view);
 			const token = ++this.prepareToken;
 			void this.prepareEpoch(view, token).catch(() => {
-				this.preparing = false;
+				if (this.prepareToken === token) this.preparing = false;
 			});
 		}
 
-		// HOLD: re-derive from the committed plan and propose the delta if anything shifted.
-		await this.holdOrResend(view);
+		// HOLD may materialize a saved stratum, but must not replay a superseded epoch's plan.
+		await this.holdOrRestore();
+		if (signal.aborted) return;
 
 		// Background scoring: warm up scores for the next epoch (async, off this path).
 		this.maybeScore(view);
@@ -525,33 +535,43 @@ export class ThermoclineConductor implements Conductor {
 		return false;
 	}
 
-	/** Advance dwell at most ONCE per tick, and only when an epoch actually fires — so the K-epoch
-	 *  probation is measured in compaction EPOCHS, not raw ticks. */
-	private advanceGraduationOnce(view: ConductorView): void {
-		if (this.gradAdvanced) return;
-		this.gradAdvanced = true;
-		const g = updateGraduation(this.gradState(), view, this.scores, this.cfg);
-		this.grad.dwell = g.dwell;
-		this.grad.graduated = g.graduated;
+	private retainedPlan(view: ConductorView): Pick<Plan, "folds" | "strata"> {
+		const folds: Plan["folds"] = [];
+		for (const u of buildUnits(view.blocks)) {
+			const ids = u.blocks.filter((b) => b.folded && !b.grouped && this.appliedFolds.has(b.id)).map((b) => b.id);
+			if (ids.length) folds.push({ unitId: u.id, ids, tier: "trim", kept: true });
+		}
+		const byId = new Map(view.blocks.map((b) => [b.id, b]));
+		const strata = this.appliedStrata.filter((s) => s.memberIds.every((id) => byId.has(id))).map((s): Plan["strata"][number] => ({
+			ids: [s.firstId, s.lastId], unitIds: s.unitIds, memberIds: s.memberIds,
+			digestKind: s.summary == null ? "drop" : "summary",
+			keptSummary: s.summary,
+			summaryTokens: s.summary == null ? 0 : this.host.countTokens(s.summary),
+		}));
+		return { folds, strata };
+	}
+
+	private draftEpoch(view: ConductorView, deterministic = false) {
+		const state = this.gradState();
+		const grad = updateGraduation(state, view, this.observations, this.cfg, this.probeRunId, this.invalidatedThrough);
+		const scores = new Map([...this.observations].map(([id, obs]) => [id, obs.score]));
+		const retained = this.retainedPlan(view);
+		const plan = planEpoch(view, scores, state, this.cfg, { deterministic, graduated: grad.graduated, retained });
+		return { plan, grad, state, scores, retained };
 	}
 
 	// ── EMERGENCY: deterministic plan, no LLM, immediate ─────────────────────────────
 	private async runEmergency(view: ConductorView): Promise<void> {
-		++this.prepareToken; // discard any in-flight prepare — the emergency commit is ground truth
+		const token = ++this.prepareToken;
 		this.preparing = false;
-		this.advanceGraduationOnce(view);
-		const plan = planEpoch(view, this.scores, this.gradState(), this.cfg, {
-			deterministic: true,
-			graduated: this.grad.graduated,
-		});
-		await this.commit(view, plan, undefined); // undefined digests → deterministic fallbacks everywhere
-		this.lastAction = "emergency";
+		const applied = await this.commit(view, this.draftEpoch(view, true), undefined, token);
+		if (applied) this.lastAction = "emergency";
 	}
 
 	// ── PREPARE: score + LLM summaries + commit (async, off every hook path) ─────────
 	private async prepareEpoch(view: ConductorView, token: number): Promise<void> {
-		// 1. Plan (deterministic paths, no LLM yet). Graduation was advanced ONCE this tick.
-		const plan = planEpoch(view, this.scores, this.gradState(), this.cfg, { graduated: this.grad.graduated });
+		// Speculate only. A superseded PREPARE must not spend a probe observation.
+		const { plan } = this.draftEpoch(view);
 
 		// 2. Fire host.complete for every digest/stratum not cached.
 		const units = buildUnits(view.blocks);
@@ -559,7 +579,7 @@ export class ThermoclineConductor implements Conductor {
 		const jobs: Promise<{ key: string; text: string } | null>[] = [];
 
 		for (const f of plan.folds) {
-			if (f.tier !== "digest") continue;
+			if (f.kept || f.tier !== "digest") continue;
 			if (this.digestCache.has(f.unitId)) continue;
 			const u = byUnit.get(f.unitId);
 			if (!u) continue;
@@ -572,8 +592,8 @@ export class ThermoclineConductor implements Conductor {
 			);
 		}
 		for (const s of plan.strata) {
-			if (s.digestKind !== "summary") continue;
-			const key = `stratum:${s.ids[0]}`;
+			if (s.digestKind !== "summary" || s.keptSummary !== undefined) continue;
+			const key = stratumDigestKey(s.ids);
 			if (this.digestCache.has(key)) continue;
 			const stratumUnits = s.unitIds.map((id) => byUnit.get(id)).filter(Boolean) as Unit[];
 			if (!stratumUnits.length) continue;
@@ -600,23 +620,36 @@ export class ThermoclineConductor implements Conductor {
 			}
 		}
 
-		// Re-plan on the LAST view (not the stale one) so the ops are fresh, then COMMIT atomically.
-		const lv = this.lastView ?? view;
-		const freshPlan = planEpoch(lv, this.scores, this.gradState(), this.cfg, { graduated: this.grad.graduated });
-		if (this.attached) await this.commit(lv, freshPlan, this.digestCache);
-		this.preparing = false;
-		this.sendStatus();
+		// Decision cutoff: take a fresh view and re-draft from the SAME committed evidence,
+		// using all observations available now. Don't wait for a probe or for any new digest jobs.
+		const live = this.materialize();
+		await this.commit(live, this.draftEpoch(live), this.digestCache, token);
+		if (this.prepareToken === token) {
+			this.preparing = false;
+			this.sendStatus();
+		}
 	}
 
 	// ── COMMIT: reconcile + real tokens + top-up, then propose ONE transaction ─────────
-	private async commit(view: ConductorView, plan: Plan, digests: Map<string, string> | undefined): Promise<void> {
-		// (1) reconcile against reality: drop any fold/stratum the agent touched during PREPARE.
-		const touched = unionSet(this.agentTouched, this.recalledThisEpoch);
-		let working = reconcilePlan(plan, touched);
+	private async commit(
+		view: ConductorView,
+		draft: ReturnType<ThermoclineConductor["draftEpoch"]>,
+		digests: Map<string, string> | undefined,
+		token: number,
+	): Promise<boolean> {
+		const touchSequence = this.touchSequence;
+		// Drop new moves involving touched blocks, but keep their current representation.
+		const touched = draft.state.agentTouched!;
+		let working = reconcilePlan(draft.plan, touched);
+		const members = new Set(working.strata.flatMap((s) => s.memberIds));
+		const folded = new Set(working.folds.map((f) => f.unitId));
+		working = { ...working, folds: [...working.folds, ...draft.retained.folds.filter(
+			(f) => !folded.has(f.unitId) && !f.ids.some((id) => members.has(id)),
+		)] };
 		// (2) substitute REAL summary tokens so the projection reflects the actual wire, then
 		// (3) top up deterministically until projected ≤ cap with those real tokens.
 		working = planWithRealStratumTokens(working, digests, (t) => this.host.countTokens(t));
-		working = this.topUpToCap(working, view, working.cap || capOf(view));
+		working = this.topUpToCap(working, view, working.cap || capOf(view), draft);
 
 		const finalProjected = project(view, appliedShapeOf(working));
 		const finalCap = working.cap || capOf(view);
@@ -629,21 +662,21 @@ export class ThermoclineConductor implements Conductor {
 		// hard-budget invariant genuinely cannot be met by this configuration — see setOverflowState.
 		this.setOverflowState(working.irreducible === true, finalProjected, finalCap, view);
 
-		// Diff the desired state against what we currently have applied and propose the delta.
 		const desired = this.desiredFromPlan(working, digests, view);
-		await this.applyDesired(desired);
+		const accepted = await this.applyDesired(desired);
+		if (!accepted || this.prepareToken !== token) return false;
 		this.appliedPlan = working;
+		this.grad = draft.grad;
 
-		// Persist the deep zone AFTER commit, deferred off every hook path (never inline disk I/O).
+		// Don't clear a new recall that arrived while the proposal was crossing the socket.
+		for (const [id, sequence] of this.agentTouched) {
+			if (sequence <= touchSequence) this.agentTouched.delete(id);
+		}
 		this.schedulePersist();
-
-		// The epoch committed — the "agent touched this epoch" veto has been consumed.
-		this.recalledThisEpoch = new Set();
-		this.agentTouched = new Set();
-
 		this.lastAction = "epoch";
-		this.rescoreNeeded = true; // tail moved; rescore before the next epoch
+		this.rescoreNeeded = true;
 		this.sendStatus();
+		return true;
 	}
 
 	/** Record (or clear) the irreducible-overflow signal so `sendStatus` can surface it with the exact
@@ -671,7 +704,7 @@ export class ThermoclineConductor implements Conductor {
 	 * Always terminates: the deterministic floor (folds + protected tail) is ≤ cap by planEpoch's
 	 * hard-cap guarantee. Mutates + returns `plan`.
 	 */
-	private topUpToCap(plan: Plan, view: ConductorView, cap: number): Plan {
+	private topUpToCap(plan: Plan, view: ConductorView, cap: number, draft: ReturnType<ThermoclineConductor["draftEpoch"]>): Plan {
 		// settle() is the ONE exit path: it (re-)stamps `plan.irreducible` from the ACTUAL final
 		// projection every time topUpToCap returns, superseding whatever planEpoch guessed before real
 		// summary tokens/merges were known. This is the authoritative post-commit-math irreducibility
@@ -692,14 +725,16 @@ export class ThermoclineConductor implements Conductor {
 		const MAX_PASSES = 3;
 		for (let pass = 0; pass < MAX_PASSES; pass++) {
 			if (project(view, appliedShapeOf(plan)) <= cap) return settle();
-			const det = planEpoch(view, this.scores, this.gradState(), this.cfg, { deterministic: true, graduated: this.grad.graduated });
+			const det = planEpoch(view, draft.scores, draft.state, this.cfg, {
+				deterministic: true, graduated: draft.grad.graduated, retained: draft.retained,
+			});
 			let added = false;
 
 			// Merge NEW deterministic folds (unit not already claimed, no member already folded).
 			for (const f of det.folds) {
 				if (claimedUnits.has(f.unitId)) continue;
 				if (f.ids.some((id) => foldedMembers.has(id))) continue;
-				plan.folds.push({ unitId: f.unitId, ids: f.ids, tier: f.tier });
+				plan.folds.push(f);
 				for (const id of f.ids) foldedMembers.add(id);
 				claimedUnits.add(f.unitId);
 				added = true;
@@ -709,13 +744,7 @@ export class ThermoclineConductor implements Conductor {
 				const units = s.unitIds ?? [];
 				if (units.some((id) => claimedUnits.has(id))) continue;
 				if (s.memberIds.some((id) => foldedMembers.has(id))) continue;
-				plan.strata.push({
-					ids: s.ids,
-					unitIds: units,
-					memberIds: s.memberIds,
-					digestKind: s.digestKind,
-					summaryTokens: s.summaryTokens,
-				});
+				plan.strata.push(s);
 				for (const id of units) claimedUnits.add(id);
 				for (const id of s.memberIds) foldedMembers.add(id);
 				for (const uid of units) for (const mid of memberIdsOfUnit.get(uid) ?? []) foldedMembers.add(mid);
@@ -731,17 +760,15 @@ export class ThermoclineConductor implements Conductor {
 		return settle();
 	}
 
-	/** HOLD — re-derive the desired state from the committed plan against the CURRENT view and
-	 *  propose only the delta. An unchanged desired state yields an empty transaction (the diff IS
-	 *  the signature-dedup). Also the seam that first applies a restored deep zone to the engine. */
-	private async holdOrResend(view: ConductorView): Promise<void> {
-		if (!this.appliedPlan) return;
-		const desired = this.desiredFromPlan(this.appliedPlan, this.digestCache, view);
-		await this.applyDesired(desired);
+	/** HOLD leaves live overlays in place. Only persisted, not-yet-applied strata need a write. */
+	private async holdOrRestore(): Promise<void> {
+		if (!this.appliedStrata.some((s) => s.groupId == null)) return;
+		const view = this.materialize();
+		await this.applyDesired(this.desiredFromPlan(this.retainedPlan(view), undefined, view));
 	}
 
 	// ── desired state + diff ────────────────────────────────────────────────────────
-	private desiredFromPlan(plan: Plan, digests: Map<string, string> | undefined, view: ConductorView): Desired {
+	private desiredFromPlan(plan: Pick<Plan, "folds" | "strata">, digests: Map<string, string> | undefined, view: ConductorView): Desired {
 		const units = buildUnits(view.blocks);
 		const byUnit = new Map(units.map((u) => [u.id, u]));
 		const folds = new Map<string, string>();
@@ -750,8 +777,10 @@ export class ThermoclineConductor implements Conductor {
 			if (!u) continue;
 			const ids = foldableMemberIds(u, f.ids);
 			if (!ids.length) continue;
-			const body = foldBody(u, f.tier, digests);
-			for (const id of ids) folds.set(id, body);
+			for (const id of ids) {
+				const body = f.kept ? this.appliedFolds.get(id) : foldBody(u, f.tier, digests);
+				if (body !== undefined) folds.set(id, body);
+			}
 		}
 		const strata = plan.strata.map((s) => {
 			const drop = s.digestKind === "drop";
@@ -761,7 +790,7 @@ export class ThermoclineConductor implements Conductor {
 				lastId: s.ids[1],
 				unitIds: s.unitIds.slice(),
 				memberIds: s.memberIds.slice(),
-				summary: drop ? null : stratumSummary(stratumUnits, s.ids[0], digests),
+				summary: drop ? null : (s.keptSummary ?? stratumSummary(stratumUnits, s.ids, digests)),
 				summaryTokens: s.summaryTokens,
 			};
 		});
@@ -770,7 +799,8 @@ export class ThermoclineConductor implements Conductor {
 
 	/** Diff `desired` against the applied state and propose ONE transaction (undo removed folds/
 	 *  strata, then apply new/changed ones). Update the applied state from what actually applied. */
-	private async applyDesired(desired: Desired): Promise<void> {
+	private async applyDesired(desired: Desired): Promise<boolean> {
+		const signal = this.abort.signal;
 		const stratumKey = (firstId: string, lastId: string) => `${firstId}|${lastId}`;
 		const desiredStrataByKey = new Map(desired.strata.map((s) => [stratumKey(s.firstId, s.lastId), s]));
 		const desiredStratumMembers = new Set(desired.strata.flatMap((s) => s.memberIds));
@@ -800,10 +830,11 @@ export class ThermoclineConductor implements Conductor {
 			}
 		}
 
-		if (!ops.length) return;
+		if (!ops.length) return true; // a valid decision can keep every representation unchanged
 
 		const baseRev = this.host.stats().rev;
 		const res = await this.host.propose({ baseRev, ops });
+		if (signal.aborted) return false;
 
 		// Snapshot the groups AFTER the transaction so the belt-and-braces below reads the REAL member
 		// set Truth applied, not the plan's intent (one query — the loop reuses it).
@@ -864,6 +895,8 @@ export class ThermoclineConductor implements Conductor {
 		// `stats().rev` is read as the baseRev arg (synchronously, before the propose is invoked), so it
 		// anchors to the post-first-propose rev exactly as the pre-migration synchronous call did.
 		if (repairs.length) await this.host.propose({ baseRev: this.host.stats().rev, ops: repairs });
+		return !signal.aborted && !repairs.length && res.results.length === ops.length &&
+			res.results.every((r) => r.applied || r.clamped === "noop");
 	}
 
 	// ── background scoring ──────────────────────────────────────────────────────────
@@ -882,17 +915,30 @@ export class ThermoclineConductor implements Conductor {
 		const candidates = cands.map((u) => ({ id: u.temperatureKey, text: u.blocks.map((b) => b.text ?? "").join("\n") }));
 		const ids = candidates.map((c) => c.id);
 
-		this.scorer({ tailText, candidates, signal: this.abort.signal })
+		const runId = ++this.probeRunId;
+		const signal = this.abort.signal;
+		this.scorer({ tailText, candidates, signal })
 			.then((scores) => {
-				for (const [id, v] of scores) this.scores.set(id, v);
-				this.attempted = new Set(ids); // REPLACE so a unit can be re-scored on the next rescoreNeeded
+				if (signal.aborted) return;
+				const attempted = new Set(ids);
+				const unitsByKey = new Map(buildUnits(this.host.blocks()).map((u) => [u.temperatureKey, u]));
+				for (const [id, score] of scores) {
+					const u = unitsByKey.get(id);
+					if (!u || !attempted.has(id) || !Number.isFinite(score)) continue;
+					if (u.ids.some((member) => runId <= (this.invalidatedThrough.get(member) ?? 0))) continue;
+					const warm = score >= this.cfg.coldThreshold;
+					const warmRunId = warm ? runId : this.observations.get(id)?.warmRunId;
+					if (warm) this.everWarm.add(u.id);
+					this.observations.set(id, { runId, score, warmRunId });
+				}
+				this.attempted = attempted; // keep the existing A1a-only scheduling policy
 				this.rescoreNeeded = false;
-				this.scoringInFlight = false;
-				this.sendStatus();
 			})
 			.catch(() => {
-				// GRACEFUL DEGRADATION: probe/python/torch absent, spawn failure, or timeout → scores
-				// stay whatever they were (possibly empty). The policy's age-based rung 3.5 carries on.
+				// Probe unavailable: no new observation. The budget ladder still runs.
+			})
+			.finally(() => {
+				if (signal.aborted) return;
 				this.scoringInFlight = false;
 				this.sendStatus();
 			});
@@ -903,10 +949,13 @@ export class ThermoclineConductor implements Conductor {
 		const liveBlockIds = new Set(view.blocks.map((b) => b.id));
 		const liveTempKeys = new Set(units.map((u) => u.temperatureKey));
 		const liveUnitIds = new Set(units.map((u) => u.id));
-		for (const k of this.scores.keys()) if (!liveTempKeys.has(k)) this.scores.delete(k);
+		for (const k of this.observations.keys()) if (!liveTempKeys.has(k)) this.observations.delete(k);
+		for (const k of this.invalidatedThrough.keys()) if (!liveBlockIds.has(k)) this.invalidatedThrough.delete(k);
 		for (const k of this.attempted) if (!liveTempKeys.has(k)) this.attempted.delete(k);
 		for (const k of this.digestCache.keys()) {
-			const stale = k.startsWith("stratum:") ? !liveBlockIds.has(k.slice("stratum:".length)) : !liveUnitIds.has(k);
+			const stale = k.startsWith("stratum:")
+				? (JSON.parse(k.slice("stratum:".length)) as string[]).some((id) => !liveBlockIds.has(id))
+				: !liveUnitIds.has(k);
 			if (stale) this.digestCache.delete(k);
 		}
 	}
@@ -926,8 +975,6 @@ export class ThermoclineConductor implements Conductor {
 					s.summaryTokens = 0;
 					continue;
 				}
-				const bare = stripTag(s.summary);
-				this.digestCache.set(`stratum:${s.firstId}`, bare);
 				// RECOUNT on restore (issue #11 F1, ADR 0025): the persisted `summaryTokens` was counted
 				// under whatever `calibration` was in effect when it was written to disk — a value that
 				// need not match THIS process's current `k` (a fresh session starts at `k=1` until its
@@ -936,10 +983,10 @@ export class ThermoclineConductor implements Conductor {
 				// subtraction mix units with `ViewBlock.tokens` (always calibrated to the CURRENT `k`) the
 				// same way the raw chars/4 bug did. Recount via the host's calibrated `countTokens` so
 				// restored strata start in the same unit as everything else `project()` reads.
-				s.summaryTokens = this.host.countTokens(bare);
+				s.summaryTokens = this.host.countTokens(s.summary);
 			}
-			// A synthetic plan so holdOrResend can emit the restored strata on the first tick. No folds
-			// (those re-derive from scores). projected/cap/targetTokens are sentinels (unused by hold).
+			// A synthetic plan marks the restored strata as an existing epoch for water-level decisions.
+			// No individual folds are persisted. projected/cap/targetTokens are sentinels.
 			this.appliedPlan = {
 				folds: [],
 				strata: this.appliedStrata.map((s) => ({
@@ -947,6 +994,7 @@ export class ThermoclineConductor implements Conductor {
 					unitIds: s.unitIds.slice(),
 					memberIds: s.memberIds.slice(),
 					digestKind: s.summary == null ? "drop" : "summary",
+					keptSummary: s.summary,
 					summaryTokens: s.summaryTokens ?? 0,
 				})),
 				projected: 0,
@@ -954,12 +1002,11 @@ export class ThermoclineConductor implements Conductor {
 				targetTokens: 0,
 			};
 			// The restored strata are only in conductor memory; the engine has no groups for them yet,
-			// so `appliedStrata[i].groupId` is null until the first holdOrResend actually groups them.
+			// so `appliedStrata[i].groupId` is null until the first HOLD actually groups them.
 			for (const s of this.appliedStrata) s.groupId = null;
 			this.restoredPendingValidation = true;
 		}
-		if (Array.isArray(saved.dwell)) this.grad.dwell = new Map(saved.dwell);
-		if (Array.isArray(saved.everWarm)) this.grad.everWarm = new Set(saved.everWarm);
+		if (Array.isArray(saved.everWarm)) for (const id of saved.everWarm) this.everWarm.add(id);
 	}
 
 	/** On the first real view after a restore, drop any stratum with a member id absent from the view
@@ -987,6 +1034,7 @@ export class ThermoclineConductor implements Conductor {
 							unitIds: s.unitIds.slice(),
 							memberIds: s.memberIds.slice(),
 							digestKind: s.summary == null ? "drop" : "summary",
+							keptSummary: s.summary,
 							summaryTokens: s.summaryTokens ?? 0,
 						})),
 						projected: 0,
@@ -1021,8 +1069,7 @@ export class ThermoclineConductor implements Conductor {
 		}
 		const data: PersistedState = {
 			strata: this.appliedStrata.map((s) => ({ ...s })),
-			dwell: [...this.grad.dwell.entries()],
-			everWarm: [...this.grad.everWarm],
+			everWarm: [...this.everWarm],
 		};
 		const p = persistPath(this.persistDir, this.sessionKey);
 		const tmp = `${p}.${process.pid}.tmp`;
@@ -1109,12 +1156,6 @@ function fmtK(tokens: number): string {
 
 // ── commit helpers (pure — ported from thermocline.mjs) ─────────────────────────────
 
-/** Strip a leading `{#code FOLDED}` tag from a restored summary so the cache holds the bare body
- *  (stratumSummary re-adds the tag). Mirrors the engine's own tag-stripping on recoverable replace. */
-function stripTag(s: string): string {
-	return s.replace(/^\s*\{#[0-9a-z]{6} FOLDED\}\s*/, "");
-}
-
 /** True iff two id collections hold the SAME set of ids (order-independent) — the belt-and-braces
  *  member-set equality between the plan's stratum and the group Truth actually applied. */
 function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
@@ -1138,8 +1179,8 @@ function appliedShapeOf(plan: Plan): Applied {
  */
 export function reconcilePlan(plan: Plan, touched: Set<string>): Plan {
 	if (!touched || touched.size === 0) return plan;
-	const folds = plan.folds.filter((f) => !f.ids.some((id) => touched.has(id)));
-	const strata = plan.strata.filter((s) => !s.memberIds.some((id) => touched.has(id)));
+	const folds = plan.folds.filter((f) => f.kept || !f.ids.some((id) => touched.has(id)));
+	const strata = plan.strata.filter((s) => s.keptSummary !== undefined || !s.memberIds.some((id) => touched.has(id)));
 	if (folds.length === plan.folds.length && strata.length === plan.strata.length) return plan;
 	return { ...plan, folds, strata };
 }
@@ -1162,8 +1203,8 @@ export function planWithRealStratumTokens(
 ): Plan {
 	const d = digests ?? new Map<string, string>();
 	const strata = plan.strata.map((s) => {
-		if (s.digestKind === "drop") return s; // a drop contributes 0 — no real text
-		const summary = d.get(`stratum:${s.ids[0]}`);
+		if (s.digestKind === "drop" || s.keptSummary !== undefined) return s;
+		const summary = d.get(stratumDigestKey(s.ids));
 		if (summary == null) return s; // no LLM text yet → keep the estimate
 		return { ...s, summaryTokens: countTokens(summary) };
 	});

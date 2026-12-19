@@ -10,20 +10,25 @@
 //   • probe-absent fallback — an empty/rejecting scorer still compresses via age-based rungs.
 //   • persistence round-trip — write after commit, restore + validate against live ids (temp dir).
 import { describe, test, expect } from "vitest";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TestHost } from "../../../core/conductor/testhost";
-import type { ConductorHost } from "../../../core/conductor/contract";
+import type { CompletionRequest, CompletionResult, ConductorHost } from "../../../core/conductor/contract";
 import type { Block } from "../../../core/types";
 import type { Op, TxnResult } from "../../../core/ops";
 import { foldTag } from "../../../core/digest";
 import { ThermoclineConductor, reconcilePlan, planWithRealStratumTokens, dropOwnStrataOldestFirst } from "./thermocline";
-import { planEpoch, emitOps, DEFAULT_CFG } from "./policy";
+import { planEpoch, emitOps, DEFAULT_CFG, stratumDigestKey } from "./policy";
 import type { Plan, ConductorView, ViewBlock } from "./policy";
 
 // ── helpers ───────────────────────────────────────────────────────────────────────────────────
 const flush = () => new Promise<void>((r) => setTimeout(r, 0)); // flush microtasks (async prepare)
+function deferred<T>() {
+	let resolve!: (v: T) => void;
+	const promise = new Promise<T>((r) => { resolve = r; });
+	return { promise, resolve };
+}
 const emptyScorer = async () => new Map<string, number>();
 const rejectScorer = async () => {
 	throw new Error("probe absent");
@@ -114,7 +119,7 @@ describe("applied group == plan (real Truth, message-atom fixed point)", () => {
 		expect(stratum.memberIds).not.toContain("a:mA:p0");
 		expect(stratum.memberIds).not.toContain("a:mA:p1");
 
-		const digests = new Map<string, string>([[`stratum:${stratum.ids[0]}`, "HOLISTIC RUN SUMMARY"]]);
+		const digests = new Map<string, string>([[stratumDigestKey(stratum.ids), "HOLISTIC RUN SUMMARY"]]);
 		host.truth.apply(emitOps(plan, digests, view), "auto");
 
 		const groups = host.truth.groups;
@@ -225,6 +230,176 @@ test("PREPARE→COMMIT: the canned LLM digest lands on the folded block", async 
 	expect(foldedWithDigest).toBe(true);
 });
 
+test("one probe observation counts once across three committed epochs", async () => {
+	const host = new TestHost();
+	host.setBudget(12_000);
+	host.setProtect(300);
+	let probeRuns = 0;
+	const cond = new ThermoclineConductor({
+		cfg: { warmWater: 0.45, highWater: 0.5 },
+		scorer: async () => {
+			probeRuns++;
+			return new Map([["b0", 0.20]]);
+		},
+	});
+	cond.attach(host);
+	host.appendBlocks(Array.from({ length: 10 }, (_, i) => block({ id: `b${i}`, order: i, tokens: 1_000 })));
+	await flush();
+	expect(host.get("b0")?.folded).toBe(true);
+
+	const dwell: (number | undefined)[] = [];
+	for (let i = 0; i < 3; i++) {
+		const previous = cond["appliedPlan"];
+		await host.commitTurn();
+		await flush();
+		expect(cond["appliedPlan"]).not.toBe(previous); // a real COMMIT, not HOLD
+		dwell.push(cond["grad"].dwell.get("b0"));
+	}
+	expect(probeRuns).toBe(1);
+	expect(dwell).toEqual([1, 1, 1]);
+
+	// Force another eligible batch for this test; A1a does not change batch scheduling.
+	cond["attempted"].clear();
+	await host.commitTurn();
+	await flush();
+	await host.commitTurn();
+	await flush();
+	expect(probeRuns).toBe(2);
+	expect(cond["grad"].dwell.get("b0")).toBe(2);
+});
+
+class DeferredSummaryHost extends TestHost {
+	gate: ReturnType<typeof deferred<CompletionResult>> | undefined;
+	proposeGate: ReturnType<typeof deferred<void>> | undefined;
+	override async propose(txn: { baseRev: number; ops: Op[] }): Promise<TxnResult> {
+		const applied = await super.propose(txn);
+		await this.proposeGate?.promise;
+		return applied;
+	}
+	override async complete(req: CompletionRequest): Promise<CompletionResult> {
+		if (req.maxOutputTokens !== 600 || !this.gate) return super.complete(req);
+		this.completeLog.push(req);
+		return this.gate.promise;
+	}
+}
+
+async function pendingGraduation() {
+	const host = new DeferredSummaryHost();
+	host.setBudget(12_000);
+	host.setProtect(300);
+	const probe = deferred<Map<string, number>>();
+	let runs = 0;
+	const cond = new ThermoclineConductor({
+		cfg: { K: 1, minRunUnits: 1, warmWater: 0.45, highWater: 0.5 },
+		scorer: () => ++runs === 1 ? Promise.resolve(new Map([["b0", 0.20]])) : probe.promise,
+	});
+	cond.attach(host);
+	host.appendBlocks(Array.from({ length: 10 }, (_, i) => block({ id: `b${i}`, order: i, tokens: 1_000 })));
+	await flush();
+	expect(host.get("b0")?.folded).toBe(true);
+	const body = host.truth.get("b0")?.subst;
+	const summary = host.gate = deferred<CompletionResult>();
+	cond["attempted"].clear(); // model a concurrent probe without changing production scheduling
+	await host.commitTurn();
+	expect(host.completeLog.some((req) => req.maxOutputTokens === 600)).toBe(true);
+	expect(runs).toBe(2);
+	return { host, cond, probe, summary, body };
+}
+
+test("a hot result arriving before the decision cutoff revokes speculative graduation without opening the fold", async () => {
+	const { host, cond, probe, summary, body } = await pendingGraduation();
+	expect(cond["grad"].dwell.get("b0")).toBe(0); // PREPARE hasn't spent the cold score
+	probe.resolve(new Map([["b0", 0.68]]));
+	await flush();
+	summary.resolve({ text: "stale speculative summary", model: "test-model" });
+	await flush();
+	expect(cond["grad"].dwell.get("b0")).toBe(0);
+	expect(cond["grad"].consumed.get("b0")).toBe(2);
+	expect(host.truth.get("b0")?.subst).toBe(body);
+	expect(host.groups()).toHaveLength(0);
+});
+
+test("a hot result after the decision cutoff can't rewrite that epoch's evidence", async () => {
+	const { host, cond, probe, summary } = await pendingGraduation();
+	const applied = host.proposeGate = deferred<void>();
+	summary.resolve({ text: "ready before the probe", model: "test-model" });
+	await flush();
+	expect(host.groups().some((g) => g.memberIds.includes("b0"))).toBe(true);
+	probe.resolve(new Map([["b0", 0.68]]));
+	await flush();
+	expect(cond["observations"].get("b0")?.runId).toBe(2);
+	expect(cond["grad"].dwell.get("b0")).toBe(0); // no COMMIT acknowledgement yet
+	applied.resolve();
+	await flush();
+	expect(cond["grad"].dwell.get("b0")).toBe(1);
+	expect(cond["grad"].consumed.get("b0")).toBe(1);
+});
+
+test("recall cancels PREPARE and invalidates both cached and pending pre-recall scores", async () => {
+	const { host, cond, probe, summary, body } = await pendingGraduation();
+	const previous = cond["appliedPlan"];
+	await host.agentRecall("b0");
+	probe.resolve(new Map([["b0", 0.20]]));
+	summary.resolve({ text: "canceled summary", model: "test-model" });
+	await flush();
+	expect(cond["appliedPlan"]).toBe(previous);
+	expect(cond["observations"].get("b0")?.runId).toBe(1); // the late pre-recall score was rejected
+	expect(cond["grad"].dwell.get("b0")).toBe(0);
+	for (let i = 0; i < 2; i++) {
+		await host.commitTurn();
+		await flush();
+	}
+	expect(cond["grad"].dwell.get("b0")).toBe(0); // even after the one-epoch veto clears
+	expect(host.truth.get("b0")?.subst).toBe(body);
+	expect(host.groups()).toHaveLength(0);
+});
+
+test("the wire emergency supersedes a pending PREPARE without spending the score twice", async () => {
+	const { host, cond, probe, summary } = await pendingGraduation();
+	host.setBudget(6_000);
+	await host.departWire();
+	expect(host.stats().liveTokens).toBeLessThanOrEqual(6_000);
+	const emergency = cond["appliedPlan"];
+	const evidence = cond["grad"];
+	expect(evidence.dwell.get("b0")).toBe(1);
+	summary.resolve({ text: "superseded summary", model: "test-model" });
+	probe.resolve(new Map());
+	await flush();
+	expect(cond["appliedPlan"]).toBe(emergency);
+	expect(cond["grad"]).toBe(evidence);
+});
+
+test("resync and detach discard old probe completions without clearing a new batch", async () => {
+	const host = new TestHost();
+	host.setBudget(12_000);
+	host.setProtect(300);
+	const batches: ReturnType<typeof deferred<Map<string, number>>>[] = [];
+	const cond = new ThermoclineConductor({
+		cfg: { warmWater: 0.45, highWater: 0.5 },
+		scorer: () => {
+			const batch = deferred<Map<string, number>>();
+			batches.push(batch);
+			return batch.promise; // deliberately ignores AbortSignal
+		},
+	});
+	cond.attach(host);
+	host.appendBlocks(Array.from({ length: 10 }, (_, i) => block({ id: `b${i}`, order: i, tokens: 1_000 })));
+	await flush();
+	expect(batches).toHaveLength(1);
+	await host.resync();
+	await host.commitTurn();
+	await flush();
+	expect(batches).toHaveLength(2);
+	batches[0].resolve(new Map([["b0", 0.20]]));
+	await flush();
+	expect(cond["scoringInFlight"]).toBe(true);
+	expect(cond["observations"].size).toBe(0);
+	cond.detach();
+	batches[1].resolve(new Map([["b0", 0.68]]));
+	await flush();
+	expect(cond["observations"].size).toBe(0);
+});
+
 // ── prepareToken discard on supersede (agent recall mid-prepare) ─────────────────────────────
 test("prepareToken discard: an agent recall mid-prepare voids the in-flight epoch (no commit)", async () => {
 	const host = new TestHost();
@@ -270,7 +445,7 @@ describe("commit helpers", () => {
 		expect(reconcilePlan(p, new Set())).toBe(p);
 	});
 	test("planWithRealStratumTokens substitutes the real summary length (~len/4) via the given countTokens", () => {
-		const out = planWithRealStratumTokens(mkPlan(), new Map([["stratum:b", "y".repeat(800)]]), (t) => Math.ceil(t.length / 4));
+		const out = planWithRealStratumTokens(mkPlan(), new Map([[stratumDigestKey(["b", "c"]), "y".repeat(800)]]), (t) => Math.ceil(t.length / 4));
 		expect(out.strata[0].summaryTokens).toBe(200); // 800 chars → 200 tokens, was 100 estimate
 	});
 	// F1 (issue #11, ADR 0025): `summaryTokens` MUST come from the host's CALIBRATED `countTokens`,
@@ -281,7 +456,7 @@ describe("commit helpers", () => {
 	test("planWithRealStratumTokens uses the CALLER's countTokens, not a hardcoded chars/4 (F1)", () => {
 		const k = 2;
 		const calibratedCountTokens = (t: string) => Math.round((t.length / 4) * k);
-		const out = planWithRealStratumTokens(mkPlan(), new Map([["stratum:b", "y".repeat(800)]]), calibratedCountTokens);
+		const out = planWithRealStratumTokens(mkPlan(), new Map([[stratumDigestKey(["b", "c"]), "y".repeat(800)]]), calibratedCountTokens);
 		expect(out.strata[0].summaryTokens).toBe(400); // 800 chars → 200 raw → 400 calibrated (k=2), NOT 200
 	});
 	test("dropOwnStrataOldestFirst converts the OLDER stratum first (conversation order)", () => {
@@ -385,6 +560,7 @@ test("wire-departing recounts an already-applied stratum after calibration chang
 			blockCount: 2,
 		}),
 		countTokens: () => 200,
+		systemPrompt: () => null,
 		digestOf: () => null,
 		complete: async () => {
 			throw new Error("unused");
@@ -458,15 +634,18 @@ test("persistence round-trip: strata persisted after commit are restored and re-
 	hostA.appendBlocks(pairs(8));
 	await flush(); // emergency commit → schedulePersist (queueMicrotask) → persistNow
 
-	const saved = JSON.parse(readFileSync(join(dir, `thermocline-state-${key}.json`), "utf8"));
+	const file = join(dir, `thermocline-state-${key}.json`);
+	const saved = JSON.parse(readFileSync(file, "utf8"));
 	expect(Array.isArray(saved.strata)).toBe(true);
 	expect(saved.strata.length).toBeGreaterThanOrEqual(1);
 	const savedMembers: string[] = saved.strata.flatMap((s: { memberIds: string[] }) => s.memberIds);
 	expect(savedMembers.length).toBeGreaterThan(0);
 
+	// Legacy dwell can't establish distinct observations. everWarm and the actual groups do survive.
+	writeFileSync(file, JSON.stringify({ ...saved, dwell: [["call0", 9]], everWarm: ["call0"] }));
 	// Conductor B (same persistDir + sessionKey) restores on attach and re-applies on the first view.
 	const hostB = new TestHost();
-	const condB = new ThermoclineConductor({ scorer: emptyScorer, persistDir: dir, sessionKey: key });
+	const condB = new ThermoclineConductor({ cfg: { lowWater: 0.96 }, scorer: emptyScorer, persistDir: dir, sessionKey: key });
 	condB.attach(hostB);
 	hostB.setBudget(200_000); // roomy → no emergency clobbers the restored deep zone on the first tick
 	hostB.setProtect(300);
@@ -476,6 +655,18 @@ test("persistence round-trip: strata persisted after commit are restored and re-
 	expect(hostB.truth.groups.length).toBeGreaterThanOrEqual(1); // the restored strata were re-grouped
 	const groupMembers = new Set(hostB.truth.groups.flatMap((g) => g.memberIds));
 	expect(savedMembers.some((id) => groupMembers.has(id))).toBe(true);
+	expect(condB["grad"].dwell.size).toBe(0);
+	expect(condB["everWarm"].has("call0")).toBe(true);
+
+	const restored = hostB.groups();
+	const previous = condB["appliedPlan"];
+	// Cross highWater but stay under this test's soft target so the budget ladder needn't change the stratum.
+	hostB.setBudget(Math.ceil(hostB.stats().liveTokens / 0.95));
+	await hostB.commitTurn();
+	await flush();
+	expect(condB["appliedPlan"]).not.toBe(previous);
+	for (const g of restored) expect(hostB.groups()).toContainEqual(g);
+	expect(condB["grad"].dwell.get("call0")).toBe(0);
 });
 
 // ── finding 6: tick serialization + prompt wire-departing emergency ───────────────────────────

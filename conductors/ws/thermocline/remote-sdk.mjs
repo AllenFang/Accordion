@@ -986,6 +986,30 @@ var Truth = class _Truth {
     const c = this.classifyGroup(g);
     return groupDigest(g, c.collapsedMembers.length ? c.collapsedMembers : c.members);
   }
+  /**
+   * Is this DROP group's collapse manifesting, RIGHT NOW, as a role-floor-forced `roleFloorRecap`
+   * stub actually sitting on the wire — as opposed to a drop that truly vanishes, pushing nothing
+   * at all? This is the ONLY legitimate carve-out `agentView.ts`'s `groupAgentReachable` may treat
+   * as reachable for a drop group: the role-validity floor (`computeDegradedDropRuns`, `wire.ts`)
+   * synthesizes that stub carrying `foldTag(g.id)` ON PURPOSE, precisely so an agent `unfold`/
+   * `recall` of it resolves back to the group it degraded FROM.
+   *
+   * `isDropGroup` alone is NOT enough: it is true for a genuine human drop too (cleared the
+   * digest box to nothing), which puts literally nothing on the wire and must stay unreachable —
+   * treating every drop as reachable would make the strongest human curation action (drop) MORE
+   * reachable than a weaker one (a custom summary, kept unreachable by `hasOwnFoldTag`), letting
+   * `recall`/`unfold` hand back content the human just chose to remove.
+   *
+   * Reuses `degradedRunKeys()` — the SAME verdict `applyPlan` reaches for the real wire, never a
+   * re-derived approximation — so this can never drift from what the agent actually receives.
+   */
+  isDegradedDropGroup(g) {
+    if (!g.folded || !this.isDropGroup(g)) return false;
+    const c = this.classifyGroup(g);
+    if (!c.collapsedRuns.length) return false;
+    const keys = this.degradedRunKeys();
+    return c.collapsedRuns.some((run) => keys.has(messageKey(run[0].id)));
+  }
   groupFullTokens(g) {
     let n = 0;
     for (const b of this.groupMembers(g)) n += b.tokens;
@@ -1479,12 +1503,62 @@ var Truth = class _Truth {
     return this.computeProtectedFromIndex();
   }
   // ── the single write path ─────────────────────────────────────────────────
+  /**
+   * `apply` is NOT atomic across a multi-op batch — each op is applied independently via
+   * `applyOne`, with no rollback if a later op fails. That is fine for the common case (a batch of
+   * independent proposals, some of which no-op) but it is UNSAFE for the "rewrite" pattern
+   * `setGroupSummary` uses: `[{ungroup, groupId}, {group, ids:[first,last], summary}]`, sent as one
+   * batch so an agent handle survives a summary edit. If the `ungroup` commits and the paired
+   * `group` is then clamped (e.g. the protected tail moved between the group's creation and the
+   * edit, or `opGroup`'s `snappedRange` widens the requested range — a later-arriving sibling
+   * message part, say — into now-protected territory) the group would otherwise vanish with no
+   * signal: `groupById` returns undefined, `groups.length` drops, and nothing surfaces the loss.
+   *
+   * Since `opGroup` always derives a group's id as `g:${memberIds[0]}`, a regroup targeting the
+   * exact same first member recreates the exact same id — so a same-batch `group` op that fails
+   * where an `ungroup` on that derived id just succeeded is unambiguously "the other half of a
+   * rewrite that didn't complete," not an unrelated failed create. We restore the pre-batch group
+   * AND retroactively flip that `ungroup`'s own `OpResult.applied` to `false` (rather than only
+   * patching local state), so the whole doomed pair reads as "nothing applied": a live host must
+   * not forward the `ungroup` half alone, since `wireEventFromTruthEvent`/`appliedOpForWire`
+   * (core/replica.ts) mirror the wire ONLY what `applied`, and a replica replaying just the
+   * `ungroup` (with no paired `group` op to trigger the same revival) would drop the group for
+   * real — a silent, undetected host/replica divergence (`rev` still bumps by one on both sides)
+   * worse than the original bug. Flipping `applied` makes the rewrite atomic in its observable
+   * effect without making EVERY multi-op batch atomic — unrelated ops in the same batch still
+   * apply/replicate independently. (A plain `resetAll` in the same batch takes precedence —
+   * nothing survives a full reset.)
+   */
   apply(ops, by, baseRev) {
     const results = [];
     const touched = /* @__PURE__ */ new Set();
     let didReset = false;
+    const revivable = /* @__PURE__ */ new Map();
     for (const op of ops) {
+      if (op.kind === "ungroup") {
+        const g = this.groupById(op.groupId);
+        const r2 = this.applyOne(op, by, baseRev, touched);
+        if (g && r2.applied) revivable.set(op.groupId, { group: g, ungroupResult: r2 });
+        results.push(r2);
+        continue;
+      }
       const r = this.applyOne(op, by, baseRev, touched);
+      if (op.kind === "resetAll" && r.applied) revivable.clear();
+      if (op.kind === "group") {
+        const revivedId = `g:${op.ids[0]}`;
+        if (r.applied) {
+          revivable.delete(revivedId);
+        } else {
+          const prior = revivable.get(revivedId);
+          if (prior && !this.groupById(revivedId)) {
+            this.groupList = [...this.groupList, prior.group];
+            prior.ungroupResult.applied = false;
+            prior.ungroupResult.detail = "regroup refused; ungroup reverted to avoid silent data loss";
+            r.detail = r.detail ? `${r.detail} \u2014 original group restored` : "original group restored";
+            revivable.delete(revivedId);
+          }
+        }
+      }
       results.push(r);
       if (r.applied && op.kind === "resetAll") didReset = true;
     }
@@ -1728,7 +1802,7 @@ var Truth = class _Truth {
     if ((this.index.get(memberIds[memberIds.length - 1]) ?? Infinity) >= this.protectedFromIndex()) return this.clamp(op, "protected");
     for (const id of memberIds) if (this.groupOf(this.get(id))) return this.clamp(op, "invalid-group", "overlaps an existing group");
     if (by !== "you" && memberIds.some((id) => this.get(id).override !== null)) return this.clamp(op, "human-override");
-    const summary = by === "you" && typeof op.summary === "string" ? stripFoldTags(op.summary) : op.summary;
+    const summary = by === "you" && typeof op.summary === "string" ? stripFoldTags(op.summary).trim() : op.summary;
     const g = { id: `g:${memberIds[0]}`, memberIds, folded: true, by, digest: summary };
     if (this.classifyGroup(g).carrier === null) return this.clamp(op, "invalid-group", "nothing collapses (all stragglers)");
     this.groupList = [...this.groupList, g];
@@ -2349,7 +2423,7 @@ var DEFAULT_CFG = {
   coldThreshold: 0.35,
   // temperature below which a unit counts as cold
   K: 3,
-  // dwell epochs a unit must stay cold+untouched before it graduates to a stratum
+  // distinct cold probe observations, consumed in separate committed epochs
   minRunUnits: 3,
   // a run shorter than this stays merely folded, never becomes a stratum
   minFoldTokens: 200
@@ -2430,28 +2504,37 @@ function project(view, applied) {
   }
   return Math.max(0, t);
 }
-function updateGraduation(state, view, scores, cfg = DEFAULT_CFG) {
-  const units = buildUnits(view.blocks);
-  const prevDwell = state.dwell ?? /* @__PURE__ */ new Map();
-  const everWarm = state.everWarm ?? /* @__PURE__ */ new Set();
+function updateGraduation(state, view, observations, cfg = DEFAULT_CFG, issuedThrough = 0, invalidatedThrough = /* @__PURE__ */ new Map()) {
   const touched = unionSet(state.agentTouched, state.recalledThisEpoch);
   const dwell = /* @__PURE__ */ new Map();
+  const consumed = /* @__PURE__ */ new Map();
+  const eligible = /* @__PURE__ */ new Set();
   const graduated = /* @__PURE__ */ new Set();
-  for (const u of units) {
-    const temp = scores.get(u.temperatureKey);
-    const cold = temp !== void 0 && temp < cfg.coldThreshold;
-    const folded = isUnitFolded(u);
-    const reWarm = !cold || u.ids.some((id) => touched.has(id)) || u.held;
-    if (reWarm || !folded || u.protected) {
+  for (const u of buildUnits(view.blocks)) {
+    const obs = observations.get(u.temperatureKey);
+    const last = state.consumed?.get(u.id) ?? 0;
+    const reset = u.ids.reduce((latest, id) => Math.max(latest, invalidatedThrough.get(id) ?? 0), 0);
+    const touchedNow = u.ids.some((id) => touched.has(id));
+    if (touchedNow || u.held || u.protected || u.grouped || !isUnitFolded(u)) {
       dwell.set(u.id, 0);
+      const lostEligibility = state.eligible?.has(u.id);
+      consumed.set(u.id, Math.max(last, reset, lostEligibility ? issuedThrough : 0));
       continue;
     }
-    const next = (prevDwell.get(u.id) ?? 0) + 1;
+    eligible.add(u.id);
+    const warm = Math.max(obs?.warmRunId ?? 0, obs && obs.score >= cfg.coldThreshold ? obs.runId : 0);
+    let next = reset > last || warm > last ? 0 : state.dwell.get(u.id) ?? 0;
+    let through = Math.max(last, reset, warm);
+    if (obs && obs.runId > through && obs.score < cfg.coldThreshold) {
+      next++;
+      through = obs.runId;
+    }
     dwell.set(u.id, next);
-    const need = everWarm.has(u.id) ? 2 * cfg.K : cfg.K;
+    consumed.set(u.id, through);
+    const need = state.everWarm?.has(u.id) || warm > 0 ? 2 * cfg.K : cfg.K;
     if (next >= need) graduated.add(u.id);
   }
-  return { dwell, graduated };
+  return { dwell, consumed, eligible, graduated };
 }
 function isUnitFolded(u) {
   return u.blocks.every((b) => b.folded);
@@ -2554,31 +2637,52 @@ function ageBasedRuns(units, view, claimed, cfg, minUnits = cfg.minRunUnits) {
   flush();
   return runs;
 }
-function planEpoch(view, scores, _state, cfg = DEFAULT_CFG, opts = {}) {
+function planEpoch(view, scores, state, cfg = DEFAULT_CFG, opts = {}) {
   const deterministic = !!opts.deterministic;
   const cap = capOf(view);
   const targetTokens = cfg.lowWater * cap;
   const units = buildUnits(view.blocks);
   const byUnit = new Map(units.map((u) => [u.id, u]));
-  const graduated = opts.graduated ?? /* @__PURE__ */ new Set();
-  const runs = sedimentRuns(view, scores, graduated, cfg, units);
-  const strata = runs.map((r) => ({
-    ids: [r.firstId, r.lastId],
-    unitIds: r.unitIds,
-    memberIds: r.memberIds,
-    digestKind: "summary",
-    // an LLM (or deterministic recap) summary; never DROP at birth
-    summaryTokens: estimateStratumTokens(r, byUnit)
-  }));
-  const claimedByStratum = new Set(strata.flatMap((s) => s.unitIds));
-  const cands = units.filter((u) => isEligibleToDeepen(u, scores, cfg) && !claimedByStratum.has(u.id)).filter((u) => savingOf(u) >= cfg.minFoldTokens).sort(
+  const strata = opts.retained?.strata.map((s) => ({ ...s })) ?? [];
+  const retainedMembers = new Set(strata.flatMap((s) => s.memberIds));
+  const claimedByStratum = new Set(units.filter((u) => u.ids.some((id) => retainedMembers.has(id))).map((u) => u.id));
+  const graduated = new Set([...opts.graduated ?? []].filter((id) => !claimedByStratum.has(id)));
+  for (const r of sedimentRuns(view, scores, graduated, cfg, units)) {
+    strata.push({
+      ids: [r.firstId, r.lastId],
+      unitIds: r.unitIds,
+      memberIds: r.memberIds,
+      digestKind: "summary",
+      summaryTokens: estimateStratumTokens(r, byUnit)
+    });
+    for (const id of r.unitIds) claimedByStratum.add(id);
+  }
+  const carried = opts.retained?.folds ?? [];
+  const carriedIds = new Set(carried.map((f) => f.unitId));
+  const touches = unionSet(state.agentTouched, state.recalledThisEpoch);
+  const touchedUnits = new Set(units.filter((u) => u.ids.some((id) => touches.has(id))).map((u) => u.id));
+  const cands = units.filter((u) => isEligibleToDeepen(u, scores, cfg) && !claimedByStratum.has(u.id) && !carriedIds.has(u.id) && !touchedUnits.has(u.id)).filter((u) => savingOf(u) >= cfg.minFoldTokens).sort(
     (a, b) => savingOf(b) - savingOf(a) || // biggest saving first
     (scores.get(a.temperatureKey) ?? 1) - (scores.get(b.temperatureKey) ?? 1) || // colder first
     a.order - b.order
     // older first
   );
-  const folds = [];
-  const foldedIds = /* @__PURE__ */ new Set();
+  const folds = carried.filter((f) => !claimedByStratum.has(f.unitId));
+  const foldedIds = new Set(folds.flatMap((f) => f.ids));
+  const blockById = new Map(view.blocks.map((b) => [b.id, b]));
+  const visibleCost = (run) => run.memberIds.reduce((n, id) => {
+    const b = blockById.get(id);
+    return n + (foldedIds.has(id) ? b.foldedTokens : b.tokens);
+  }, 0);
+  const removeMemberFolds = (run) => {
+    const ids = new Set(run.unitIds);
+    for (let i = folds.length - 1; i >= 0; i--) {
+      if (!ids.has(folds[i].unitId)) continue;
+      for (const id of folds[i].ids) foldedIds.delete(id);
+      folds.splice(i, 1);
+    }
+  };
+  const sortStrata = () => strata.sort((a, b) => blockById.get(a.ids[0]).order - blockById.get(b.ids[0]).order);
   const applied = () => ({
     foldedIds,
     strata: strata.map((s) => ({ memberIds: s.memberIds, summaryTokens: s.summaryTokens }))
@@ -2592,27 +2696,33 @@ function planEpoch(view, scores, _state, cfg = DEFAULT_CFG, opts = {}) {
       if (isMemberFoldable(byUnit.get(u.id), id)) foldedIds.add(id);
     }
   }
+  sortStrata();
   mergeOverCeiling(strata, cap, cfg, byUnit);
   if (project(view, applied()) > targetTokens) {
     const claimedBeforeLastResort = /* @__PURE__ */ new Set([
       ...claimedByStratum,
-      ...folds.flatMap((f) => byUnit.get(f.unitId)?.ids ?? [])
+      ...folds.filter((f) => !f.kept).map((f) => f.unitId),
+      ...touchedUnits
     ]);
     const ageRuns = ageBasedRuns(units, view, claimedBeforeLastResort, cfg);
     for (const r of ageRuns) {
       if (project(view, applied()) <= targetTokens) break;
       const alreadyClaimed = r.unitIds.some((id) => claimedBeforeLastResort.has(id));
       if (alreadyClaimed) continue;
+      const summaryTokens = estimateStratumTokens(r, byUnit);
+      if (summaryTokens >= visibleCost(r)) continue;
+      removeMemberFolds(r);
       const stratumEntry = {
         ids: [r.firstId, r.lastId],
         unitIds: r.unitIds,
         memberIds: r.memberIds,
         digestKind: "summary",
-        summaryTokens: estimateStratumTokens(r, byUnit)
+        summaryTokens
       };
       strata.push(stratumEntry);
       for (const uid of r.unitIds) claimedBeforeLastResort.add(uid);
     }
+    sortStrata();
     mergeOverCeiling(strata, cap, cfg, byUnit);
   }
   dropStrataOldestFirst(strata, view, applied, targetTokens);
@@ -2638,12 +2748,15 @@ function planEpoch(view, scores, _state, cfg = DEFAULT_CFG, opts = {}) {
         claimed.add(foldU.id);
         continue;
       }
-      const forceRuns = ageBasedRuns(units, view, claimed, cfg, 1);
+      const groupClaimed = new Set(claimed);
+      for (const f of folds) if (f.kept) groupClaimed.delete(f.unitId);
+      const forceRuns = ageBasedRuns(units, view, groupClaimed, cfg, 1);
       if (forceRuns.length) {
         const best = forceRuns[0];
-        const bestTok = runMemberTokens(best, byUnit);
+        const bestTok = visibleCost(best);
         const summaryTokens = estimateStratumTokens(best, byUnit);
         const reduces = bestTok > summaryTokens;
+        removeMemberFolds(best);
         strata.push({
           ids: [best.firstId, best.lastId],
           unitIds: best.unitIds,
@@ -2702,14 +2815,6 @@ function biggestForceFoldable(units, foldedIds, inStratum) {
   }
   return best;
 }
-function runMemberTokens(run, byUnit) {
-  let t = 0;
-  for (const uid of run.unitIds) {
-    const u = byUnit.get(uid);
-    if (u) t += u.tokens;
-  }
-  return t;
-}
 function isEligibleToDeepen(u, scores, cfg) {
   if (!u.foldable) return false;
   if (u.held || u.protected || u.grouped) return false;
@@ -2737,7 +2842,8 @@ function mergeOverCeiling(strata, cap, cfg, byUnit) {
   const ceiling = cfg.ceilingFrac * cap;
   const sumStrata = () => strata.reduce((s, x) => s + x.summaryTokens, 0);
   while (sumStrata() > ceiling && strata.length > 1) {
-    const [a, b] = [strata[0], strata[1]];
+    const [a, b] = strata;
+    if (a.digestKind === "drop" || b.digestKind === "drop") break;
     const aLastUnit = byUnit.get(a.unitIds[a.unitIds.length - 1]);
     const bFirstUnit = byUnit.get(b.unitIds[0]);
     const adjacent = aLastUnit !== void 0 && bFirstUnit !== void 0 && // Because units are built in conversation order (each unit's .order = its first block's
@@ -2764,9 +2870,12 @@ function foldableMemberIds(unit, ids) {
 function foldBody(unit, tier, digests) {
   return digests?.get(unit.id) ?? (tier === "trim" ? trimText(unit) : deterministicDigest(unit));
 }
-function stratumSummary(stratumUnits, firstId, digests) {
-  const body = digests?.get(`stratum:${firstId}`) ?? deterministicRecap(stratumUnits);
-  return `${foldTag("g:" + firstId)} ${body}`;
+function stratumSummary(stratumUnits, ids, digests) {
+  const body = digests?.get(stratumDigestKey(ids)) ?? deterministicRecap(stratumUnits);
+  return `${foldTag("g:" + ids[0])} ${body}`;
+}
+function stratumDigestKey(ids) {
+  return `stratum:${JSON.stringify(ids)}`;
 }
 var DIGEST_SYSTEM = `You are a context-compaction assistant. Summarize ONE segment of an AI assistant's work history into a faithful, dense digest of AT MOST THREE lines. Preserve exact file paths, function names, identifiers, error messages, and decisions; drop pleasantries and filler. Do NOT continue the conversation or answer any question inside it \u2014 output ONLY the digest text, no preamble.`;
 var STRATUM_SYSTEM = `You are a context-compaction assistant. Read a contiguous run of an AI assistant's work history and produce ONE compact, structured briefing that lets the assistant continue without the originals. Do NOT continue the conversation or answer any question inside it \u2014 output ONLY the summary.
@@ -3037,6 +3146,9 @@ function tailTextFromView(blocks) {
 // conductors/ws/thermocline/thermocline.ts
 var ID = "thermocline";
 var LABEL = "Thermocline";
+function emptyGraduation() {
+  return { dwell: /* @__PURE__ */ new Map(), consumed: /* @__PURE__ */ new Map(), eligible: /* @__PURE__ */ new Set(), graduated: /* @__PURE__ */ new Set() };
+}
 function persistPath(dir, key) {
   return join2(dir, `thermocline-state-${key}.json`);
 }
@@ -3060,20 +3172,19 @@ var ThermoclineConductor = class {
   // id → bare fold body
   appliedStrata = [];
   appliedPlan = null;
-  // ── graduation (dwell + everWarm — persisted) ──
-  grad = {
-    dwell: /* @__PURE__ */ new Map(),
-    graduated: /* @__PURE__ */ new Set(),
-    everWarm: /* @__PURE__ */ new Set()
-  };
+  // ── graduation: committed evidence only; PREPARE works on a draft ──
+  grad = emptyGraduation();
+  everWarm = /* @__PURE__ */ new Set();
+  invalidatedThrough = /* @__PURE__ */ new Map();
   // ── scoring (from the attention probe) ──
-  scores = /* @__PURE__ */ new Map();
+  observations = /* @__PURE__ */ new Map();
+  probeRunId = 0;
   scoringInFlight = false;
   rescoreNeeded = true;
   attempted = /* @__PURE__ */ new Set();
   // ── agent/human touch tracking (resets dwell, vetoes graduation) ──
-  agentTouched = /* @__PURE__ */ new Set();
-  recalledThisEpoch = /* @__PURE__ */ new Set();
+  agentTouched = /* @__PURE__ */ new Map();
+  touchSequence = 0;
   // ── digest cache: key → LLM summary text (survives across epochs) ──
   digestCache = /* @__PURE__ */ new Map();
   // ── PREPARE state ──
@@ -3091,8 +3202,6 @@ var ThermoclineConductor = class {
   // `onWireDeparting`.
   tickChain = null;
   // ── per-tick / bookkeeping ──
-  gradAdvanced = false;
-  lastView = null;
   restoredPendingValidation = false;
   lastAction = "hold";
   lastFill = 0;
@@ -3118,7 +3227,7 @@ var ThermoclineConductor = class {
   attach(host) {
     this.host = host;
     this.attached = true;
-    this.abort = new AbortController();
+    this.resetEvidence();
     this.tickChain = null;
     this.restore();
     this.off = host.on((e) => this.onEvent(e));
@@ -3166,12 +3275,18 @@ var ThermoclineConductor = class {
     let sawProtectChange = false;
     for (const c of changes) {
       if (c.by === "agent" && (c.what === "recall" || c.what === "unfold") && c.id) {
-        this.agentTouched.add(c.id);
-        this.recalledThisEpoch.add(c.id);
+        this.noteTouch(c.id);
         sawAgentTouch = true;
         if (c.what === "unfold") this.appliedFolds.delete(c.id);
       }
       if (c.what === "protect") sawProtectChange = true;
+      if (c.by === "agent" && c.what === "ungroup" && c.groupId) {
+        const prior = this.appliedStrata.find((s) => s.groupId === c.groupId);
+        if (!prior) continue;
+        for (const id of prior.memberIds) this.noteTouch(id);
+        sawAgentTouch = true;
+        this.appliedStrata = this.appliedStrata.filter((s) => s !== prior);
+      }
     }
     if (sawAgentTouch && this.preparing) {
       ++this.prepareToken;
@@ -3181,18 +3296,30 @@ var ThermoclineConductor = class {
       return this.enqueueTick();
     }
   }
-  /** The host state was rebuilt — drop tracked desired state and re-restore from disk. */
-  onResync() {
-    this.appliedFolds.clear();
-    this.appliedStrata = [];
-    this.appliedPlan = null;
-    this.grad = { dwell: /* @__PURE__ */ new Map(), graduated: /* @__PURE__ */ new Set(), everWarm: /* @__PURE__ */ new Set() };
-    this.scores.clear();
-    this.attempted.clear();
-    this.digestCache.clear();
+  noteTouch(id) {
+    this.agentTouched.set(id, ++this.touchSequence);
+    this.invalidatedThrough.set(id, this.probeRunId);
+  }
+  resetEvidence() {
+    this.abort.abort();
+    this.abort = new AbortController();
+    ++this.prepareToken;
+    this.preparing = false;
+    this.grad = emptyGraduation();
+    this.invalidatedThrough.clear();
     this.agentTouched.clear();
-    this.recalledThisEpoch.clear();
-    this.restore();
+    this.observations.clear();
+    this.attempted.clear();
+    this.rescoreNeeded = true;
+    this.scoringInFlight = false;
+  }
+  /** Keep only overlays the rebuilt Truth still has; never replay a stale pending plan. */
+  onResync() {
+    this.resetEvidence();
+    this.reconcileAppliedAgainstView();
+    this.appliedPlan = null;
+    this.digestCache.clear();
+    if (!this.appliedStrata.length) this.restore();
   }
   /** LAST-LINE HARD-CAP guarantee, right before the wire departs to the model. Strictly
    *  deterministic (no LLM, no inline disk I/O); the only `await` is the async-by-contract (v2)
@@ -3205,11 +3332,10 @@ var ThermoclineConductor = class {
    *  every mutation funnels through `applyDesired`, which reconciles `appliedFolds`/`appliedStrata`
    *  from the propose's REAL per-op results (a duplicate/stale op clamps to a no-op, never
    *  double-recorded), and `runEmergency` bumps `prepareToken` + clears `preparing` synchronously so
-   *  a concurrent prepare is discarded. Any residual bookkeeping drift self-heals on the next tick's
-   *  `holdOrResend`, which re-derives desired-from-plan against the live view. */
+   *  a concurrent prepare is discarded. Any residual bookkeeping drift is reconciled against
+   *  the live view before the next decision. */
   async onWireDeparting() {
     const view = this.materialize();
-    this.lastView = view;
     this.reconcileAppliedAgainstView();
     if (project(view, this.appliedForProject()) > capOf(view)) {
       await this.runEmergency(view);
@@ -3244,11 +3370,9 @@ var ThermoclineConductor = class {
   }
   gradState() {
     return {
-      dwell: this.grad.dwell,
-      graduated: this.grad.graduated,
-      everWarm: this.grad.everWarm,
-      agentTouched: this.agentTouched,
-      recalledThisEpoch: this.recalledThisEpoch
+      ...this.grad,
+      everWarm: this.everWarm,
+      agentTouched: new Set(this.agentTouched.keys())
     };
   }
   appliedForProject() {
@@ -3304,12 +3428,17 @@ var ThermoclineConductor = class {
       const b = this.host.get(id);
       if (!b || !b.folded) {
         this.appliedFolds.delete(id);
+        this.invalidatedThrough.set(id, this.probeRunId);
         changed = true;
       }
     }
     if (this.appliedStrata.length) {
-      const liveGroupIds = new Set(this.host.groups().map((g) => g.id));
-      const kept = this.appliedStrata.filter((s) => s.groupId == null || liveGroupIds.has(s.groupId));
+      const liveGroups = new Map(this.host.groups().map((g) => [g.id, g]));
+      const kept = this.appliedStrata.filter((s) => {
+        if (s.groupId == null) return true;
+        const live = liveGroups.get(s.groupId);
+        return live?.folded && sameIdSet(live.memberIds, s.memberIds);
+      });
       if (kept.length !== this.appliedStrata.length) {
         this.appliedStrata = kept;
         changed = true;
@@ -3336,20 +3465,15 @@ var ThermoclineConductor = class {
   }
   async runTick() {
     const view = this.materialize();
-    this.lastView = view;
-    this.gradAdvanced = false;
+    const signal = this.abort.signal;
     this.validateRestoredStrata(view);
     this.reconcileAppliedAgainstView();
     const cap = capOf(view);
     let fill = cap > 0 ? project(view, this.appliedForProject()) / cap : 0;
-    const units = buildUnits(view.blocks);
-    for (const u of units) {
-      const temp = this.scores.get(u.temperatureKey);
-      if (temp !== void 0 && temp >= this.cfg.coldThreshold) this.grad.everWarm.add(u.id);
-    }
-    this.pruneMaps(view, units);
+    this.pruneMaps(view, buildUnits(view.blocks));
     if (fill > 1) {
       await this.runEmergency(view);
+      if (signal.aborted) return;
       fill = cap > 0 ? project(view, this.appliedForProject()) / cap : fill;
     } else {
       this.irreducibleOverflow = false;
@@ -3358,13 +3482,13 @@ var ThermoclineConductor = class {
     this.lastFill = fill;
     if (fill >= this.cfg.warmWater && !this.preparing && !this.irreducibleOverflow && this.needNewEpoch(fill)) {
       this.preparing = true;
-      this.advanceGraduationOnce(view);
       const token = ++this.prepareToken;
       void this.prepareEpoch(view, token).catch(() => {
-        this.preparing = false;
+        if (this.prepareToken === token) this.preparing = false;
       });
     }
-    await this.holdOrResend(view);
+    await this.holdOrRestore();
+    if (signal.aborted) return;
     this.maybeScore(view);
     this.sendStatus();
   }
@@ -3374,35 +3498,46 @@ var ThermoclineConductor = class {
     if (fill >= this.cfg.highWater) return true;
     return false;
   }
-  /** Advance dwell at most ONCE per tick, and only when an epoch actually fires — so the K-epoch
-   *  probation is measured in compaction EPOCHS, not raw ticks. */
-  advanceGraduationOnce(view) {
-    if (this.gradAdvanced) return;
-    this.gradAdvanced = true;
-    const g = updateGraduation(this.gradState(), view, this.scores, this.cfg);
-    this.grad.dwell = g.dwell;
-    this.grad.graduated = g.graduated;
+  retainedPlan(view) {
+    const folds = [];
+    for (const u of buildUnits(view.blocks)) {
+      const ids = u.blocks.filter((b) => b.folded && !b.grouped && this.appliedFolds.has(b.id)).map((b) => b.id);
+      if (ids.length) folds.push({ unitId: u.id, ids, tier: "trim", kept: true });
+    }
+    const byId = new Map(view.blocks.map((b) => [b.id, b]));
+    const strata = this.appliedStrata.filter((s) => s.memberIds.every((id) => byId.has(id))).map((s) => ({
+      ids: [s.firstId, s.lastId],
+      unitIds: s.unitIds,
+      memberIds: s.memberIds,
+      digestKind: s.summary == null ? "drop" : "summary",
+      keptSummary: s.summary,
+      summaryTokens: s.summary == null ? 0 : this.host.countTokens(s.summary)
+    }));
+    return { folds, strata };
+  }
+  draftEpoch(view, deterministic = false) {
+    const state = this.gradState();
+    const grad = updateGraduation(state, view, this.observations, this.cfg, this.probeRunId, this.invalidatedThrough);
+    const scores = new Map([...this.observations].map(([id, obs]) => [id, obs.score]));
+    const retained = this.retainedPlan(view);
+    const plan = planEpoch(view, scores, state, this.cfg, { deterministic, graduated: grad.graduated, retained });
+    return { plan, grad, state, scores, retained };
   }
   // ── EMERGENCY: deterministic plan, no LLM, immediate ─────────────────────────────
   async runEmergency(view) {
-    ++this.prepareToken;
+    const token = ++this.prepareToken;
     this.preparing = false;
-    this.advanceGraduationOnce(view);
-    const plan = planEpoch(view, this.scores, this.gradState(), this.cfg, {
-      deterministic: true,
-      graduated: this.grad.graduated
-    });
-    await this.commit(view, plan, void 0);
-    this.lastAction = "emergency";
+    const applied = await this.commit(view, this.draftEpoch(view, true), void 0, token);
+    if (applied) this.lastAction = "emergency";
   }
   // ── PREPARE: score + LLM summaries + commit (async, off every hook path) ─────────
   async prepareEpoch(view, token) {
-    const plan = planEpoch(view, this.scores, this.gradState(), this.cfg, { graduated: this.grad.graduated });
+    const { plan } = this.draftEpoch(view);
     const units = buildUnits(view.blocks);
     const byUnit = new Map(units.map((u) => [u.id, u]));
     const jobs = [];
     for (const f of plan.folds) {
-      if (f.tier !== "digest") continue;
+      if (f.kept || f.tier !== "digest") continue;
       if (this.digestCache.has(f.unitId)) continue;
       const u = byUnit.get(f.unitId);
       if (!u) continue;
@@ -3413,8 +3548,8 @@ var ThermoclineConductor = class {
       );
     }
     for (const s of plan.strata) {
-      if (s.digestKind !== "summary") continue;
-      const key = `stratum:${s.ids[0]}`;
+      if (s.digestKind !== "summary" || s.keptSummary !== void 0) continue;
+      const key = stratumDigestKey(s.ids);
       if (this.digestCache.has(key)) continue;
       const stratumUnits = s.unitIds.map((id) => byUnit.get(id)).filter(Boolean);
       if (!stratumUnits.length) continue;
@@ -3430,31 +3565,42 @@ var ThermoclineConductor = class {
         this.digestCache.set(r.value.key, r.value.text);
       }
     }
-    const lv = this.lastView ?? view;
-    const freshPlan = planEpoch(lv, this.scores, this.gradState(), this.cfg, { graduated: this.grad.graduated });
-    if (this.attached) await this.commit(lv, freshPlan, this.digestCache);
-    this.preparing = false;
-    this.sendStatus();
+    const live = this.materialize();
+    await this.commit(live, this.draftEpoch(live), this.digestCache, token);
+    if (this.prepareToken === token) {
+      this.preparing = false;
+      this.sendStatus();
+    }
   }
   // ── COMMIT: reconcile + real tokens + top-up, then propose ONE transaction ─────────
-  async commit(view, plan, digests) {
-    const touched = unionSet(this.agentTouched, this.recalledThisEpoch);
-    let working = reconcilePlan(plan, touched);
+  async commit(view, draft, digests, token) {
+    const touchSequence = this.touchSequence;
+    const touched = draft.state.agentTouched;
+    let working = reconcilePlan(draft.plan, touched);
+    const members = new Set(working.strata.flatMap((s) => s.memberIds));
+    const folded = new Set(working.folds.map((f) => f.unitId));
+    working = { ...working, folds: [...working.folds, ...draft.retained.folds.filter(
+      (f) => !folded.has(f.unitId) && !f.ids.some((id) => members.has(id))
+    )] };
     working = planWithRealStratumTokens(working, digests, (t) => this.host.countTokens(t));
-    working = this.topUpToCap(working, view, working.cap || capOf(view));
+    working = this.topUpToCap(working, view, working.cap || capOf(view), draft);
     const finalProjected = project(view, appliedShapeOf(working));
     const finalCap = working.cap || capOf(view);
     working = { ...working, projected: finalProjected };
     this.setOverflowState(working.irreducible === true, finalProjected, finalCap, view);
     const desired = this.desiredFromPlan(working, digests, view);
-    await this.applyDesired(desired);
+    const accepted = await this.applyDesired(desired);
+    if (!accepted || this.prepareToken !== token) return false;
     this.appliedPlan = working;
+    this.grad = draft.grad;
+    for (const [id, sequence] of this.agentTouched) {
+      if (sequence <= touchSequence) this.agentTouched.delete(id);
+    }
     this.schedulePersist();
-    this.recalledThisEpoch = /* @__PURE__ */ new Set();
-    this.agentTouched = /* @__PURE__ */ new Set();
     this.lastAction = "epoch";
     this.rescoreNeeded = true;
     this.sendStatus();
+    return true;
   }
   /** Record (or clear) the irreducible-overflow signal so `sendStatus` can surface it with the exact
    *  numbers and `runTick` can gate PREPARE off an un-winnable plan. Always overwrites — there is no
@@ -3477,7 +3623,7 @@ var ThermoclineConductor = class {
    * Always terminates: the deterministic floor (folds + protected tail) is ≤ cap by planEpoch's
    * hard-cap guarantee. Mutates + returns `plan`.
    */
-  topUpToCap(plan, view, cap) {
+  topUpToCap(plan, view, cap, draft) {
     const settle = () => {
       plan.irreducible = project(view, appliedShapeOf(plan)) > cap;
       return plan;
@@ -3490,12 +3636,16 @@ var ThermoclineConductor = class {
     const MAX_PASSES = 3;
     for (let pass = 0; pass < MAX_PASSES; pass++) {
       if (project(view, appliedShapeOf(plan)) <= cap) return settle();
-      const det = planEpoch(view, this.scores, this.gradState(), this.cfg, { deterministic: true, graduated: this.grad.graduated });
+      const det = planEpoch(view, draft.scores, draft.state, this.cfg, {
+        deterministic: true,
+        graduated: draft.grad.graduated,
+        retained: draft.retained
+      });
       let added = false;
       for (const f of det.folds) {
         if (claimedUnits.has(f.unitId)) continue;
         if (f.ids.some((id) => foldedMembers.has(id))) continue;
-        plan.folds.push({ unitId: f.unitId, ids: f.ids, tier: f.tier });
+        plan.folds.push(f);
         for (const id of f.ids) foldedMembers.add(id);
         claimedUnits.add(f.unitId);
         added = true;
@@ -3504,13 +3654,7 @@ var ThermoclineConductor = class {
         const units = s.unitIds ?? [];
         if (units.some((id) => claimedUnits.has(id))) continue;
         if (s.memberIds.some((id) => foldedMembers.has(id))) continue;
-        plan.strata.push({
-          ids: s.ids,
-          unitIds: units,
-          memberIds: s.memberIds,
-          digestKind: s.digestKind,
-          summaryTokens: s.summaryTokens
-        });
+        plan.strata.push(s);
         for (const id of units) claimedUnits.add(id);
         for (const id of s.memberIds) foldedMembers.add(id);
         for (const uid of units) for (const mid of memberIdsOfUnit.get(uid) ?? []) foldedMembers.add(mid);
@@ -3522,13 +3666,11 @@ var ThermoclineConductor = class {
     dropOwnStrataOldestFirst(plan, view, cap);
     return settle();
   }
-  /** HOLD — re-derive the desired state from the committed plan against the CURRENT view and
-   *  propose only the delta. An unchanged desired state yields an empty transaction (the diff IS
-   *  the signature-dedup). Also the seam that first applies a restored deep zone to the engine. */
-  async holdOrResend(view) {
-    if (!this.appliedPlan) return;
-    const desired = this.desiredFromPlan(this.appliedPlan, this.digestCache, view);
-    await this.applyDesired(desired);
+  /** HOLD leaves live overlays in place. Only persisted, not-yet-applied strata need a write. */
+  async holdOrRestore() {
+    if (!this.appliedStrata.some((s) => s.groupId == null)) return;
+    const view = this.materialize();
+    await this.applyDesired(this.desiredFromPlan(this.retainedPlan(view), void 0, view));
   }
   // ── desired state + diff ────────────────────────────────────────────────────────
   desiredFromPlan(plan, digests, view) {
@@ -3540,8 +3682,10 @@ var ThermoclineConductor = class {
       if (!u) continue;
       const ids = foldableMemberIds(u, f.ids);
       if (!ids.length) continue;
-      const body = foldBody(u, f.tier, digests);
-      for (const id of ids) folds.set(id, body);
+      for (const id of ids) {
+        const body = f.kept ? this.appliedFolds.get(id) : foldBody(u, f.tier, digests);
+        if (body !== void 0) folds.set(id, body);
+      }
     }
     const strata = plan.strata.map((s) => {
       const drop = s.digestKind === "drop";
@@ -3551,7 +3695,7 @@ var ThermoclineConductor = class {
         lastId: s.ids[1],
         unitIds: s.unitIds.slice(),
         memberIds: s.memberIds.slice(),
-        summary: drop ? null : stratumSummary(stratumUnits, s.ids[0], digests),
+        summary: drop ? null : s.keptSummary ?? stratumSummary(stratumUnits, s.ids, digests),
         summaryTokens: s.summaryTokens
       };
     });
@@ -3560,6 +3704,7 @@ var ThermoclineConductor = class {
   /** Diff `desired` against the applied state and propose ONE transaction (undo removed folds/
    *  strata, then apply new/changed ones). Update the applied state from what actually applied. */
   async applyDesired(desired) {
+    const signal = this.abort.signal;
     const stratumKey = (firstId, lastId) => `${firstId}|${lastId}`;
     const desiredStrataByKey = new Map(desired.strata.map((s) => [stratumKey(s.firstId, s.lastId), s]));
     const desiredStratumMembers = new Set(desired.strata.flatMap((s) => s.memberIds));
@@ -3581,9 +3726,10 @@ var ThermoclineConductor = class {
         ops.push({ kind: "group", ids: [s.firstId, s.lastId], summary: s.summary });
       }
     }
-    if (!ops.length) return;
+    if (!ops.length) return true;
     const baseRev = this.host.stats().rev;
     const res = await this.host.propose({ baseRev, ops });
+    if (signal.aborted) return false;
     const groupsAfter = this.host.groups();
     const repairs = [];
     for (const r of res.results) {
@@ -3623,6 +3769,7 @@ var ThermoclineConductor = class {
       }
     }
     if (repairs.length) await this.host.propose({ baseRev: this.host.stats().rev, ops: repairs });
+    return !signal.aborted && !repairs.length && res.results.length === ops.length && res.results.every((r) => r.applied || r.clamped === "noop");
   }
   // ── background scoring ──────────────────────────────────────────────────────────
   maybeScore(view) {
@@ -3636,13 +3783,26 @@ var ThermoclineConductor = class {
     this.scoringInFlight = true;
     const candidates = cands.map((u) => ({ id: u.temperatureKey, text: u.blocks.map((b) => b.text ?? "").join("\n") }));
     const ids = candidates.map((c) => c.id);
-    this.scorer({ tailText, candidates, signal: this.abort.signal }).then((scores) => {
-      for (const [id, v] of scores) this.scores.set(id, v);
-      this.attempted = new Set(ids);
+    const runId = ++this.probeRunId;
+    const signal = this.abort.signal;
+    this.scorer({ tailText, candidates, signal }).then((scores) => {
+      if (signal.aborted) return;
+      const attempted = new Set(ids);
+      const unitsByKey = new Map(buildUnits(this.host.blocks()).map((u) => [u.temperatureKey, u]));
+      for (const [id, score] of scores) {
+        const u = unitsByKey.get(id);
+        if (!u || !attempted.has(id) || !Number.isFinite(score)) continue;
+        if (u.ids.some((member) => runId <= (this.invalidatedThrough.get(member) ?? 0))) continue;
+        const warm = score >= this.cfg.coldThreshold;
+        const warmRunId = warm ? runId : this.observations.get(id)?.warmRunId;
+        if (warm) this.everWarm.add(u.id);
+        this.observations.set(id, { runId, score, warmRunId });
+      }
+      this.attempted = attempted;
       this.rescoreNeeded = false;
-      this.scoringInFlight = false;
-      this.sendStatus();
     }).catch(() => {
+    }).finally(() => {
+      if (signal.aborted) return;
       this.scoringInFlight = false;
       this.sendStatus();
     });
@@ -3652,10 +3812,11 @@ var ThermoclineConductor = class {
     const liveBlockIds = new Set(view.blocks.map((b) => b.id));
     const liveTempKeys = new Set(units.map((u) => u.temperatureKey));
     const liveUnitIds = new Set(units.map((u) => u.id));
-    for (const k of this.scores.keys()) if (!liveTempKeys.has(k)) this.scores.delete(k);
+    for (const k of this.observations.keys()) if (!liveTempKeys.has(k)) this.observations.delete(k);
+    for (const k of this.invalidatedThrough.keys()) if (!liveBlockIds.has(k)) this.invalidatedThrough.delete(k);
     for (const k of this.attempted) if (!liveTempKeys.has(k)) this.attempted.delete(k);
     for (const k of this.digestCache.keys()) {
-      const stale = k.startsWith("stratum:") ? !liveBlockIds.has(k.slice("stratum:".length)) : !liveUnitIds.has(k);
+      const stale = k.startsWith("stratum:") ? JSON.parse(k.slice("stratum:".length)).some((id) => !liveBlockIds.has(id)) : !liveUnitIds.has(k);
       if (stale) this.digestCache.delete(k);
     }
   }
@@ -3672,9 +3833,7 @@ var ThermoclineConductor = class {
           s.summaryTokens = 0;
           continue;
         }
-        const bare = stripTag(s.summary);
-        this.digestCache.set(`stratum:${s.firstId}`, bare);
-        s.summaryTokens = this.host.countTokens(bare);
+        s.summaryTokens = this.host.countTokens(s.summary);
       }
       this.appliedPlan = {
         folds: [],
@@ -3683,6 +3842,7 @@ var ThermoclineConductor = class {
           unitIds: s.unitIds.slice(),
           memberIds: s.memberIds.slice(),
           digestKind: s.summary == null ? "drop" : "summary",
+          keptSummary: s.summary,
           summaryTokens: s.summaryTokens ?? 0
         })),
         projected: 0,
@@ -3692,8 +3852,7 @@ var ThermoclineConductor = class {
       for (const s of this.appliedStrata) s.groupId = null;
       this.restoredPendingValidation = true;
     }
-    if (Array.isArray(saved.dwell)) this.grad.dwell = new Map(saved.dwell);
-    if (Array.isArray(saved.everWarm)) this.grad.everWarm = new Set(saved.everWarm);
+    if (Array.isArray(saved.everWarm)) for (const id of saved.everWarm) this.everWarm.add(id);
   }
   /** On the first real view after a restore, drop any stratum with a member id absent from the view
    *  (an interior member can vanish while boundary ids survive — project() would stay low forever and
@@ -3714,6 +3873,7 @@ var ThermoclineConductor = class {
           unitIds: s.unitIds.slice(),
           memberIds: s.memberIds.slice(),
           digestKind: s.summary == null ? "drop" : "summary",
+          keptSummary: s.summary,
           summaryTokens: s.summaryTokens ?? 0
         })),
         projected: 0,
@@ -3744,8 +3904,7 @@ var ThermoclineConductor = class {
     }
     const data = {
       strata: this.appliedStrata.map((s) => ({ ...s })),
-      dwell: [...this.grad.dwell.entries()],
-      everWarm: [...this.grad.everWarm]
+      everWarm: [...this.everWarm]
     };
     const p = persistPath(this.persistDir, this.sessionKey);
     const tmp = `${p}.${process.pid}.tmp`;
@@ -3794,9 +3953,6 @@ function heldOutsideTailTokens(view) {
 function fmtK(tokens) {
   return String(Math.round(tokens / 1e3));
 }
-function stripTag(s) {
-  return s.replace(/^\s*\{#[0-9a-z]{6} FOLDED\}\s*/, "");
-}
 function sameIdSet(a, b) {
   if (a.length !== b.length) return false;
   const set = new Set(a);
@@ -3811,16 +3967,16 @@ function appliedShapeOf(plan) {
 }
 function reconcilePlan(plan, touched) {
   if (!touched || touched.size === 0) return plan;
-  const folds = plan.folds.filter((f) => !f.ids.some((id) => touched.has(id)));
-  const strata = plan.strata.filter((s) => !s.memberIds.some((id) => touched.has(id)));
+  const folds = plan.folds.filter((f) => f.kept || !f.ids.some((id) => touched.has(id)));
+  const strata = plan.strata.filter((s) => s.keptSummary !== void 0 || !s.memberIds.some((id) => touched.has(id)));
   if (folds.length === plan.folds.length && strata.length === plan.strata.length) return plan;
   return { ...plan, folds, strata };
 }
 function planWithRealStratumTokens(plan, digests, countTokens) {
   const d = digests ?? /* @__PURE__ */ new Map();
   const strata = plan.strata.map((s) => {
-    if (s.digestKind === "drop") return s;
-    const summary = d.get(`stratum:${s.ids[0]}`);
+    if (s.digestKind === "drop" || s.keptSummary !== void 0) return s;
+    const summary = d.get(stratumDigestKey(s.ids));
     if (summary == null) return s;
     return { ...s, summaryTokens: countTokens(summary) };
   });

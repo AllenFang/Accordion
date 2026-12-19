@@ -20,6 +20,7 @@ import type { Op, TxnResult } from "../../../core/ops";
 import { foldTag } from "../../../core/digest";
 import { ThermoclineConductor, reconcilePlan, planWithRealStratumTokens, dropOwnStrataOldestFirst } from "./thermocline";
 import { planEpoch, emitOps, DEFAULT_CFG, stratumDigestKey } from "./policy";
+import { PROBE_INTERVAL_MS } from "./probeSchedule";
 import type { Plan, ConductorView, ViewBlock } from "./policy";
 
 // ── helpers ───────────────────────────────────────────────────────────────────────────────────
@@ -230,16 +231,74 @@ test("PREPARE→COMMIT: the canned LLM digest lands on the folded block", async 
 	expect(foldedWithDigest).toBe(true);
 });
 
+test("HOLD sends a rescore before high water; PREPARE and emergency do not wait for it", async () => {
+	const host = new TestHost();
+	const budget = 12_000;
+	host.setBudget(budget);
+	host.setProtect(300);
+	const stalled = deferred<Map<string, number>>();
+	const batches: string[][] = [];
+	let now = 0;
+	const cond = new ThermoclineConductor({
+		probeNow: () => now,
+		scorer: ({ candidates }) => {
+			batches.push(candidates.map((c) => c.id));
+			return batches.length === 1 ? Promise.resolve(new Map(candidates.map((c) => [c.id, 0.20]))) : stalled.promise;
+		},
+	});
+	cond.attach(host);
+	try {
+		host.appendBlocks(Array.from({ length: 9 }, (_, i) => block({ id: `b${i}`, order: i })));
+		await flush();
+		expect(batches).toHaveLength(0);
+		host.appendBlocks([block({ id: "b9", order: 9 })]);
+		await flush();
+		expect(batches).toHaveLength(1);
+		expect(host.get("b0")?.folded).toBe(true);
+
+		const plan = cond["appliedPlan"];
+		now += PROBE_INTERVAL_MS;
+		host.appendBlocks([block({ id: "b10", order: 10, tokens: Math.ceil(budget * 0.85 - host.stats().liveTokens) })]);
+		await flush();
+		expect(cond["lastFill"]).toBeGreaterThanOrEqual(DEFAULT_CFG.warmWater);
+		expect(cond["lastFill"]).toBeLessThan(DEFAULT_CFG.highWater);
+		expect(cond["appliedPlan"]).toBe(plan);
+		expect(batches).toHaveLength(2);
+		expect(batches[1]).toContain("b0");
+
+		now += PROBE_INTERVAL_MS;
+		host.appendBlocks([block({ id: "b11", order: 11, tokens: Math.ceil(budget * 0.95 - host.stats().liveTokens) })]);
+		await flush();
+		expect(cond["appliedPlan"]).not.toBe(plan);
+		expect(cond["lastAction"]).toBe("epoch");
+		expect(host.stats().liveTokens).toBeLessThan(budget * DEFAULT_CFG.warmWater);
+		const normal = cond["appliedPlan"];
+
+		// A single append now crosses both trigger lines AND the hard cap while the probe is stalled.
+		host.appendBlocks([block({ id: "b12", order: 12, tokens: 6_000 })]);
+		await host.departWire();
+		await flush();
+		expect(cond["appliedPlan"]).not.toBe(normal);
+		expect(host.stats().liveTokens).toBeLessThanOrEqual(budget);
+		expect(cond["scoringInFlight"]).toBe(true);
+		expect(batches).toHaveLength(2);
+	} finally {
+		cond.detach();
+	}
+});
+
 test("one probe observation counts once across three committed epochs", async () => {
 	const host = new TestHost();
 	host.setBudget(12_000);
 	host.setProtect(300);
 	let probeRuns = 0;
+	let now = 0;
 	const cond = new ThermoclineConductor({
 		cfg: { warmWater: 0.45, highWater: 0.5 },
-		scorer: async () => {
+		probeNow: () => now,
+		scorer: async ({ candidates }) => {
 			probeRuns++;
-			return new Map([["b0", 0.20]]);
+			return new Map(candidates.map((c) => [c.id, 0.20]));
 		},
 	});
 	cond.attach(host);
@@ -258,9 +317,9 @@ test("one probe observation counts once across three committed epochs", async ()
 	expect(probeRuns).toBe(1);
 	expect(dwell).toEqual([1, 1, 1]);
 
-	// Force another eligible batch for this test; A1a does not change batch scheduling.
-	cond["attempted"].clear();
-	await host.commitTurn();
+	// A changed work tail gives this unit a genuinely new observation with the same value.
+	now += PROBE_INTERVAL_MS;
+	host.appendBlocks([block({ id: "b10", order: 10, tokens: 300 })]);
 	await flush();
 	await host.commitTurn();
 	await flush();
@@ -283,15 +342,20 @@ class DeferredSummaryHost extends TestHost {
 	}
 }
 
-async function pendingGraduation() {
+async function pendingGraduation({ allowRescore = true } = {}) {
 	const host = new DeferredSummaryHost();
 	host.setBudget(12_000);
 	host.setProtect(300);
 	const probe = deferred<Map<string, number>>();
-	let runs = 0;
+	let now = 0;
+	const batches: { id: string; text: string }[][] = [];
 	const cond = new ThermoclineConductor({
+		probeNow: () => now,
 		cfg: { K: 1, minRunUnits: 1, warmWater: 0.45, highWater: 0.5 },
-		scorer: () => ++runs === 1 ? Promise.resolve(new Map([["b0", 0.20]])) : probe.promise,
+		scorer: ({ candidates }) => {
+			batches.push(candidates);
+			return batches.length === 1 ? Promise.resolve(new Map(candidates.map((c) => [c.id, 0.20]))) : probe.promise;
+		},
 	});
 	cond.attach(host);
 	host.appendBlocks(Array.from({ length: 10 }, (_, i) => block({ id: `b${i}`, order: i, tokens: 1_000 })));
@@ -299,12 +363,22 @@ async function pendingGraduation() {
 	expect(host.get("b0")?.folded).toBe(true);
 	const body = host.truth.get("b0")?.subst;
 	const summary = host.gate = deferred<CompletionResult>();
-	cond["attempted"].clear(); // model a concurrent probe without changing production scheduling
-	await host.commitTurn();
+	if (allowRescore) now += PROBE_INTERVAL_MS;
+	host.appendBlocks([block({ id: "b10", order: 10, tokens: 300 })]);
+	await flush();
 	expect(host.completeLog.some((req) => req.maxOutputTokens === 600)).toBe(true);
-	expect(runs).toBe(2);
+	expect(batches).toHaveLength(allowRescore ? 2 : 1);
+	if (allowRescore) expect(batches[1]).toContainEqual({ id: "b0", text: "b0" }); // original, not the digest
 	return { host, cond, probe, summary, body };
 }
+
+test("without a rescore, the same history deep-folds b0 on its available cold observation", async () => {
+	const { host, cond, summary } = await pendingGraduation({ allowRescore: false });
+	summary.resolve({ text: "cold stratum summary", model: "test-model" });
+	await flush();
+	expect(cond["grad"].consumed.get("b0")).toBe(1);
+	expect(host.groups().some((g) => g.memberIds.includes("b0"))).toBe(true);
+});
 
 test("a hot result arriving before the decision cutoff revokes speculative graduation without opening the fold", async () => {
 	const { host, cond, probe, summary, body } = await pendingGraduation();
@@ -316,7 +390,7 @@ test("a hot result arriving before the decision cutoff revokes speculative gradu
 	expect(cond["grad"].dwell.get("b0")).toBe(0);
 	expect(cond["grad"].consumed.get("b0")).toBe(2);
 	expect(host.truth.get("b0")?.subst).toBe(body);
-	expect(host.groups()).toHaveLength(0);
+	expect(host.groups().some((g) => g.memberIds.includes("b0"))).toBe(false);
 });
 
 test("a hot result after the decision cutoff can't rewrite that epoch's evidence", async () => {
@@ -351,7 +425,7 @@ test("recall cancels PREPARE and invalidates both cached and pending pre-recall 
 	}
 	expect(cond["grad"].dwell.get("b0")).toBe(0); // even after the one-epoch veto clears
 	expect(host.truth.get("b0")?.subst).toBe(body);
-	expect(host.groups()).toHaveLength(0);
+	expect(host.groups().some((g) => g.memberIds.includes("b0"))).toBe(false);
 });
 
 test("the wire emergency supersedes a pending PREPARE without spending the score twice", async () => {

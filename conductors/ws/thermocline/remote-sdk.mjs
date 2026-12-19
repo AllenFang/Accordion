@@ -2405,6 +2405,7 @@ function runRemoteConductor(conductor, opts) {
 }
 
 // conductors/ws/thermocline/thermocline.ts
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync as writeFileSync2, renameSync, readFileSync as readFileSync2 } from "node:fs";
 import { homedir } from "node:os";
 import { join as join2 } from "node:path";
@@ -3140,8 +3141,58 @@ function tailTextFromView(blocks) {
     if (!b.protected) break;
     if (b.text !== void 0) text = b.text + "\n" + text;
   }
-  return text;
+  return capTailNewest(text, TAIL_CHAR_CAP);
 }
+
+// conductors/ws/thermocline/probeSchedule.ts
+var PROBE_INTERVAL_MS = 4e3;
+var MAX_BATCH = 32;
+var MAX_RESCORES = 8;
+function canProbe(u) {
+  return !u.protected && !u.held && !u.grouped;
+}
+var ProbeSchedule = class {
+  lastDispatchAt = -Infinity;
+  history = /* @__PURE__ */ new Map();
+  ready(now) {
+    return now - this.lastDispatchAt >= PROBE_INTERVAL_MS;
+  }
+  select(units, tailKey, now) {
+    if (!this.ready(now)) return [];
+    const initial = [];
+    const rescore = [];
+    for (const u of units) {
+      if (!canProbe(u)) continue;
+      const last = this.history.get(u.temperatureKey)?.lastSuccess;
+      if (!last) initial.push(u);
+      else if (last.tailKey !== tailKey && isUnitFolded(u)) rescore.push(u);
+    }
+    const olderAttemptFirst = (a, b) => {
+      const pa = this.history.get(a.temperatureKey);
+      const pb = this.history.get(b.temperatureKey);
+      const aa = pa?.lastAttemptAt ?? -Infinity;
+      const ab = pb?.lastAttemptAt ?? -Infinity;
+      if (aa !== ab) return aa - ab;
+      return (pa?.lastSuccess?.completedAt ?? 0) - (pb?.lastSuccess?.completedAt ?? 0) || a.order - b.order;
+    };
+    const repeat = rescore.sort(olderAttemptFirst).slice(0, MAX_RESCORES);
+    const first = initial.sort(olderAttemptFirst).slice(0, MAX_BATCH - repeat.length);
+    return [...first, ...repeat].sort((a, b) => a.order - b.order);
+  }
+  markSent(units, now) {
+    this.lastDispatchAt = now;
+    for (const { temperatureKey: key } of units) {
+      this.history.set(key, { ...this.history.get(key), lastAttemptAt: now });
+    }
+  }
+  markSuccess(key, tailKey, completedAt) {
+    const prev = this.history.get(key);
+    if (prev) this.history.set(key, { ...prev, lastSuccess: { tailKey, completedAt } });
+  }
+  prune(liveKeys) {
+    for (const key of this.history.keys()) if (!liveKeys.has(key)) this.history.delete(key);
+  }
+};
 
 // conductors/ws/thermocline/thermocline.ts
 var ID = "thermocline";
@@ -3162,6 +3213,7 @@ var ThermoclineConductor = class {
   holdWireUpToMs = 200;
   cfg;
   scorer;
+  probeNow;
   persistDir;
   sessionKey;
   host;
@@ -3180,8 +3232,7 @@ var ThermoclineConductor = class {
   observations = /* @__PURE__ */ new Map();
   probeRunId = 0;
   scoringInFlight = false;
-  rescoreNeeded = true;
-  attempted = /* @__PURE__ */ new Set();
+  probeSchedule = new ProbeSchedule();
   // ── agent/human touch tracking (resets dwell, vetoes graduation) ──
   agentTouched = /* @__PURE__ */ new Map();
   touchSequence = 0;
@@ -3220,6 +3271,7 @@ var ThermoclineConductor = class {
   constructor(opts = {}) {
     this.cfg = { ...DEFAULT_CFG, ...opts.cfg ?? {} };
     this.scorer = opts.scorer ?? scoreCandidates;
+    this.probeNow = opts.probeNow ?? (() => performance.now());
     this.persistDir = opts.persistDir ?? join2(process.env.ACCORDION_HOME || homedir(), ".accordion", "conductors");
     this.sessionKey = opts.sessionKey ?? null;
   }
@@ -3309,8 +3361,7 @@ var ThermoclineConductor = class {
     this.invalidatedThrough.clear();
     this.agentTouched.clear();
     this.observations.clear();
-    this.attempted.clear();
-    this.rescoreNeeded = true;
+    this.probeSchedule = new ProbeSchedule();
     this.scoringInFlight = false;
   }
   /** Keep only overlays the rebuilt Truth still has; never replay a stale pending plan. */
@@ -3489,7 +3540,7 @@ var ThermoclineConductor = class {
     }
     await this.holdOrRestore();
     if (signal.aborted) return;
-    this.maybeScore(view);
+    this.maybeScore();
     this.sendStatus();
   }
   /** A new epoch is warranted when there is no plan, OR the projected fill is already ≥ highWater. */
@@ -3598,7 +3649,6 @@ var ThermoclineConductor = class {
     }
     this.schedulePersist();
     this.lastAction = "epoch";
-    this.rescoreNeeded = true;
     this.sendStatus();
     return true;
   }
@@ -3772,34 +3822,37 @@ var ThermoclineConductor = class {
     return !signal.aborted && !repairs.length && res.results.length === ops.length && res.results.every((r) => r.applied || r.clamped === "noop");
   }
   // ── background scoring ──────────────────────────────────────────────────────────
-  maybeScore(view) {
-    const units = buildUnits(view.blocks);
-    const cands = units.filter((u) => !u.protected && !u.held && !this.attempted.has(u.temperatureKey));
-    const fill = this.lastFill;
-    if (fill < this.cfg.warmWater || this.scoringInFlight || !(this.rescoreNeeded || cands.length)) return;
-    if (!cands.length) return;
-    const tailText = tailTextFromView(view.blocks);
+  maybeScore() {
+    if (this.lastFill < this.cfg.warmWater || this.scoringInFlight) return;
+    const now = this.probeNow();
+    if (!this.probeSchedule.ready(now)) return;
+    const blocks = this.host.blocks();
+    const tailText = tailTextFromView(blocks);
     if (!tailText.trim()) return;
+    const tailKey = createHash("sha256").update(tailText).digest("hex");
+    const cands = this.probeSchedule.select(buildUnits(blocks), tailKey, now);
+    if (!cands.length) return;
     this.scoringInFlight = true;
+    this.probeSchedule.markSent(cands, now);
     const candidates = cands.map((u) => ({ id: u.temperatureKey, text: u.blocks.map((b) => b.text ?? "").join("\n") }));
-    const ids = candidates.map((c) => c.id);
+    const sentByKey = new Map(cands.map((u) => [u.temperatureKey, u]));
     const runId = ++this.probeRunId;
     const signal = this.abort.signal;
-    this.scorer({ tailText, candidates, signal }).then((scores) => {
+    void Promise.resolve().then(() => signal.aborted ? /* @__PURE__ */ new Map() : this.scorer({ tailText, candidates, signal })).then((scores) => {
       if (signal.aborted) return;
-      const attempted = new Set(ids);
+      const doneAt = this.probeNow();
       const unitsByKey = new Map(buildUnits(this.host.blocks()).map((u) => [u.temperatureKey, u]));
       for (const [id, score] of scores) {
+        const sent = sentByKey.get(id);
         const u = unitsByKey.get(id);
-        if (!u || !attempted.has(id) || !Number.isFinite(score)) continue;
+        if (!sent || !u || !sameIdSet(sent.ids, u.ids) || !Number.isFinite(score)) continue;
         if (u.ids.some((member) => runId <= (this.invalidatedThrough.get(member) ?? 0))) continue;
         const warm = score >= this.cfg.coldThreshold;
         const warmRunId = warm ? runId : this.observations.get(id)?.warmRunId;
         if (warm) this.everWarm.add(u.id);
         this.observations.set(id, { runId, score, warmRunId });
+        this.probeSchedule.markSuccess(id, tailKey, doneAt);
       }
-      this.attempted = attempted;
-      this.rescoreNeeded = false;
     }).catch(() => {
     }).finally(() => {
       if (signal.aborted) return;
@@ -3814,7 +3867,7 @@ var ThermoclineConductor = class {
     const liveUnitIds = new Set(units.map((u) => u.id));
     for (const k of this.observations.keys()) if (!liveTempKeys.has(k)) this.observations.delete(k);
     for (const k of this.invalidatedThrough.keys()) if (!liveBlockIds.has(k)) this.invalidatedThrough.delete(k);
-    for (const k of this.attempted) if (!liveTempKeys.has(k)) this.attempted.delete(k);
+    this.probeSchedule.prune(liveTempKeys);
     for (const k of this.digestCache.keys()) {
       const stale = k.startsWith("stratum:") ? JSON.parse(k.slice("stratum:".length)).some((id) => !liveBlockIds.has(id)) : !liveUnitIds.has(k);
       if (stale) this.digestCache.delete(k);

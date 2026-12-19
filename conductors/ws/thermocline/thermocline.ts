@@ -27,6 +27,7 @@
 // synchronously (so the fold rides the departing wire), and the only `await` is the async-by-contract
 // (v2) `propose` itself, which settles on a microtask inside the hold window. The expensive
 // PREPARE/LLM machinery runs on `turn-committed`, never inside the hold window.
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync, renameSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -56,6 +57,7 @@ import {
 	buildStratumPrompt,
 } from "./policy";
 import { scoreCandidates, tailTextFromView, type Scorer } from "./scorer";
+import { ProbeSchedule } from "./probeSchedule";
 
 const ID = "thermocline";
 const LABEL = "Thermocline";
@@ -102,6 +104,8 @@ export interface ThermoclineOptions {
 	cfg?: Partial<Config>;
 	/** Injected temperature scorer. Default: the real Python attention probe. Tests pass a fake. */
 	scorer?: Scorer;
+	/** Monotonic milliseconds, injectable so replay and tests can control the probe cooldown. */
+	probeNow?: () => number;
 	/** Directory for `thermocline-state-<sessionKey>.json`. Default `~/.accordion/conductors`. Tests
 	 *  pass a temp dir so the real `~/.accordion` is never touched. */
 	persistDir?: string;
@@ -128,6 +132,7 @@ export class ThermoclineConductor implements Conductor {
 
 	private readonly cfg: Config;
 	private readonly scorer: Scorer;
+	private readonly probeNow: () => number;
 	private readonly persistDir: string;
 	private readonly sessionKey: string | null;
 
@@ -149,8 +154,7 @@ export class ThermoclineConductor implements Conductor {
 	private observations = new Map<string, TemperatureObservation>();
 	private probeRunId = 0;
 	private scoringInFlight = false;
-	private rescoreNeeded = true;
-	private attempted = new Set<string>();
+	private probeSchedule = new ProbeSchedule();
 
 	// ── agent/human touch tracking (resets dwell, vetoes graduation) ──
 	private agentTouched = new Map<string, number>();
@@ -196,6 +200,7 @@ export class ThermoclineConductor implements Conductor {
 	constructor(opts: ThermoclineOptions = {}) {
 		this.cfg = { ...DEFAULT_CFG, ...(opts.cfg ?? {}) };
 		this.scorer = opts.scorer ?? scoreCandidates;
+		this.probeNow = opts.probeNow ?? (() => performance.now());
 		this.persistDir = opts.persistDir ?? join(process.env.ACCORDION_HOME || homedir(), ".accordion", "conductors");
 		this.sessionKey = opts.sessionKey ?? null;
 	}
@@ -305,8 +310,7 @@ export class ThermoclineConductor implements Conductor {
 		this.invalidatedThrough.clear();
 		this.agentTouched.clear();
 		this.observations.clear();
-		this.attempted.clear();
-		this.rescoreNeeded = true;
+		this.probeSchedule = new ProbeSchedule();
 		this.scoringInFlight = false;
 	}
 
@@ -522,8 +526,8 @@ export class ThermoclineConductor implements Conductor {
 		await this.holdOrRestore();
 		if (signal.aborted) return;
 
-		// Background scoring: warm up scores for the next epoch (async, off this path).
-		this.maybeScore(view);
+		// Background scoring: schedule even in HOLD, but never wait for a result.
+		this.maybeScore();
 
 		this.sendStatus();
 	}
@@ -674,7 +678,6 @@ export class ThermoclineConductor implements Conductor {
 		}
 		this.schedulePersist();
 		this.lastAction = "epoch";
-		this.rescoreNeeded = true;
 		this.sendStatus();
 		return true;
 	}
@@ -900,39 +903,42 @@ export class ThermoclineConductor implements Conductor {
 	}
 
 	// ── background scoring ──────────────────────────────────────────────────────────
-	private maybeScore(view: ConductorView): void {
-		const units = buildUnits(view.blocks);
-		const cands = units.filter((u) => !u.protected && !u.held && !this.attempted.has(u.temperatureKey));
-		const fill = this.lastFill;
-
-		if (fill < this.cfg.warmWater || this.scoringInFlight || !(this.rescoreNeeded || cands.length)) return;
+	private maybeScore(): void {
+		if (this.lastFill < this.cfg.warmWater || this.scoringInFlight) return;
+		const now = this.probeNow();
+		if (!this.probeSchedule.ready(now)) return;
+		// HOLD/COMMIT can have changed fold depth while runTick awaited a transaction.
+		const blocks = this.host.blocks();
+		const tailText = tailTextFromView(blocks);
+		if (!tailText.trim()) return;
+		// Fingerprint the capped payload, not the whole protected region. Python still applies
+		// token truncation, so a different fingerprint only indicates a possible change in focus.
+		const tailKey = createHash("sha256").update(tailText).digest("hex");
+		const cands = this.probeSchedule.select(buildUnits(blocks), tailKey, now);
 		if (!cands.length) return;
 
-		const tailText = tailTextFromView(view.blocks);
-		if (!tailText.trim()) return; // no work tail to score against
-
 		this.scoringInFlight = true;
+		this.probeSchedule.markSent(cands, now); // even failure/partial results consume the cooldown
 		const candidates = cands.map((u) => ({ id: u.temperatureKey, text: u.blocks.map((b) => b.text ?? "").join("\n") }));
-		const ids = candidates.map((c) => c.id);
-
+		const sentByKey = new Map(cands.map((u) => [u.temperatureKey, u]));
 		const runId = ++this.probeRunId;
 		const signal = this.abort.signal;
-		this.scorer({ tailText, candidates, signal })
+		void Promise.resolve().then(() => signal.aborted ? new Map<string, number>() : this.scorer({ tailText, candidates, signal }))
 			.then((scores) => {
 				if (signal.aborted) return;
-				const attempted = new Set(ids);
+				const doneAt = this.probeNow();
 				const unitsByKey = new Map(buildUnits(this.host.blocks()).map((u) => [u.temperatureKey, u]));
 				for (const [id, score] of scores) {
+					const sent = sentByKey.get(id);
 					const u = unitsByKey.get(id);
-					if (!u || !attempted.has(id) || !Number.isFinite(score)) continue;
+					if (!sent || !u || !sameIdSet(sent.ids, u.ids) || !Number.isFinite(score)) continue;
 					if (u.ids.some((member) => runId <= (this.invalidatedThrough.get(member) ?? 0))) continue;
 					const warm = score >= this.cfg.coldThreshold;
 					const warmRunId = warm ? runId : this.observations.get(id)?.warmRunId;
 					if (warm) this.everWarm.add(u.id);
 					this.observations.set(id, { runId, score, warmRunId });
+					this.probeSchedule.markSuccess(id, tailKey, doneAt);
 				}
-				this.attempted = attempted; // keep the existing A1a-only scheduling policy
-				this.rescoreNeeded = false;
 			})
 			.catch(() => {
 				// Probe unavailable: no new observation. The budget ladder still runs.
@@ -951,7 +957,7 @@ export class ThermoclineConductor implements Conductor {
 		const liveUnitIds = new Set(units.map((u) => u.id));
 		for (const k of this.observations.keys()) if (!liveTempKeys.has(k)) this.observations.delete(k);
 		for (const k of this.invalidatedThrough.keys()) if (!liveBlockIds.has(k)) this.invalidatedThrough.delete(k);
-		for (const k of this.attempted) if (!liveTempKeys.has(k)) this.attempted.delete(k);
+		this.probeSchedule.prune(liveTempKeys);
 		for (const k of this.digestCache.keys()) {
 			const stale = k.startsWith("stratum:")
 				? (JSON.parse(k.slice("stratum:".length)) as string[]).some((id) => !liveBlockIds.has(id))

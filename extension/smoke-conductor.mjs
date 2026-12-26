@@ -27,6 +27,7 @@
  * fails fast and the age-based fallback is what carries the strategy — a real degradation, not a stub.
  *
  * Run: node smoke-conductor.mjs   (also chained after smoke.mjs in the `smoke` npm script)
+ * Optional: node smoke-conductor.mjs --rescore checks a scripted probe over the same live path.
  */
 import { createJiti } from "jiti";
 import { WebSocket } from "ws";
@@ -249,6 +250,79 @@ await waitFor(() => inbox.event.some((e) => e.event?.kind === "locks" && (e.even
 }
 
 console.log(`  spawn e2e: pumped ${pumped} hooks · strata landed=${landedGroups} · holdTimeouts=${holdTimeouts} · lastHoldMs=${lastHoldMs}ms (window 200ms)`);
+
+// Opt-in: a real probe child process with the same JSON contract, but no Python packages or GPU.
+// The default smoke above remains a genuine missing-binary test.
+async function smokeRescore() {
+	const script = path.join(HOME, "fake-probe.mjs");
+	const log = path.join(HOME, "probe-log.jsonl");
+	fs.writeFileSync(script, `
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const input = JSON.parse(readFileSync(args[args.indexOf("--in") + 1], "utf8"));
+const output = args[args.indexOf("--out") + 1];
+const rescore = input.tail.includes("RESCORE-TAIL");
+const outputs = input.blocks.map(({ id, text }) => ({ id, original: text.startsWith("ORIGINAL-") }));
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ rescore, outputs }) + "\\n");
+if (rescore) await new Promise((resolve) => setTimeout(resolve, 20_000));
+writeFileSync(output, JSON.stringify({ scores: Object.fromEntries(outputs.map(({ id }) => [id, rescore ? 0.68 : 0.20])) }));
+`);
+	process.env.ATTN_PROBE_PYTHON = process.execPath;
+	process.env.ATTN_PROBE_SCRIPT = script;
+	const { hydrateSnapshot } = await jiti.import("../core/replica.ts");
+	const { linearize } = await jiti.import("../core/wire.ts");
+	const configuredBudget = 30_000;
+	const text = (i, chars, marker = `ORIGINAL-${i}: `) => ({ role: "assistant",
+		content: [{ type: "text", text: marker + "x".repeat(chars - 2 * marker.length) + marker }], // marker survives tail cap
+		responseId: `probe-smoke-${i}`, timestamp: T0 + 1000 + i });
+	const history = Array.from({ length: 10 }, (_, i) => text(i, 10_000)); // ~83% with no folds
+	const append = (m) => { history.push(m); handlers.message_end({ message: m }); };
+	const batches = () => {
+		try { return fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)); }
+		catch (e) { if (e.code === "ENOENT") return []; throw e; }
+	};
+	const snapshotTruth = async () => {
+		const n = inbox.snapshot.length;
+		resnapshot();
+		await waitFor(() => inbox.snapshot.length > n, 3000, "rescore snapshot");
+		const snap = inbox.snapshot.at(-1);
+		return hydrateSnapshot(snap.meta, snap.state);
+	};
+	await Promise.resolve(handlers.context({ messages: history }, ctx)); // fresh durable IDs rebuild Truth
+	inbox.conductorStatus.length = 0;
+	sendCmd({ kind: "selectConductor", id: "thermocline" });
+	await waitFor(() => batches().length === 1, 5000, "initial scripted probe");
+	await waitFor(() => inbox.conductorStatus.some((s) => s.metrics?.folded > 0 && s.metrics?.scoring === false),
+		5000, "initial probe completed and folds landed");
+	const before = await snapshotTruth();
+	const folded = new Set(before.computeFoldOps().map((op) => op.id));
+	if (!folded.size) throw new Error("no individual wire folds before rescore");
+	const beforeTokens = before.stats().liveTokens;
+	await sleep(4100); // the real runner uses its own monotonic 4-second clock
+	append(text(10, 4 * (Math.round(configuredBudget * 0.85) - beforeTokens), "RESCORE-TAIL: "));
+	await waitFor(() => batches().length === 2, 5000, "follow-up scripted probe before high water");
+	const [first, second] = batches();
+	const firstIds = new Set(first.outputs.map((o) => o.id));
+	if (!second.rescore || !second.outputs.some((o) => folded.has(o.id) && firstIds.has(o.id) && o.original)) {
+		throw new Error(`no already-scored, individually folded unit was sent again with its original text (folds=${[...folded]}; first=${[...firstIds]}; second=${JSON.stringify(second)})`);
+	}
+	const between = await snapshotTruth();
+	const tokens = between.stats().liveTokens;
+	if (tokens / configuredBudget < 0.8 || tokens / configuredBudget >= 0.9) throw new Error(`rescore not in HOLD band (${tokens} tokens)`);
+	append(text(11, 4 * (Math.round(configuredBudget * 0.95) - tokens)));
+	await waitFor(() => inbox.conductorStatus.some((s) => s.metrics?.folded > folded.size && s.metrics?.scoring === true),
+		5000, "normal compression while rescore is still running");
+	append(text(12, 30_000)); // jump well over cap while the rescore is still running
+	const wire = await Promise.resolve(handlers.context({ messages: history }, ctx));
+	const outgoing = linearize(wire?.messages ?? history).reduce((n, b) => n + b.tokens, 0);
+	if (outgoing > configuredBudget) throw new Error(`wire left over budget while the rescore was pending (${outgoing} tokens)`);
+	console.log("  rescore e2e: same folded unit sent again with original text · normal and emergency compression did not wait");
+}
+
+if (process.argv.includes("--rescore") && !fails.length) {
+	try { await smokeRescore(); }
+	catch (e) { fails.push(`rescore smoke: ${e.message}`); }
+}
 
 // ── teardown ────────────────────────────────────────────────────────────────────
 try { ws.close(); } catch { /* ignore */ }

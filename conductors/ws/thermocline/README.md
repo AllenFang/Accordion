@@ -57,11 +57,25 @@ writes `{ scores:{id:0..1}, meta:{…} }`. Higher = hotter = keep live longer; t
 **coldest** first. Install the probe's deps with `pip install -r probe/requirements.txt` (a CUDA
 GPU is ideal; CPU works, slower).
 
+When measured fill reaches `warmWater` (80% by default), a conductor tick can start one
+background probe, even if there's already a plan and fill is still below `highWater` (90%).
+There is no timer or wait on the compression path. Requests are at least 4 seconds apart and
+contain at most 32 candidates, at most 8 of which are deliberate rescores of individually folded
+units. Protected, held, and grouped units aren't selected. Rescores use the original text only
+when the capped tail differs from the one last scored successfully for that unit. Missing or
+failed results preserve previous scores; retry attempts also consume the cooldown.
+
+Run `cd extension && node smoke-conductor.mjs --rescore` for the real runner and WebSocket path
+with a scripted subprocess. This checks dispatch and non-blocking compression, not Qwen quality
+or latency. The offline A/B replay is available via `THERMOCLINE_REPLAY_BASELINE=<trusted-local-ref>`
+when running `npm --prefix app test -- thermocline.replay.test.ts` from the repo root. The replay
+reports follow-up scores separately from applied folds.
+
 ## Graceful degradation (mandatory)
 
 If the probe binary, `python3`, or `torch`/`transformers` is absent — or the spawn fails, or it
-times out — the scoring promise **rejects**, the conductor catches it, and the score map simply
-stays empty. The policy's **age-based rung 3.5** and the **hard-cap floor** are probe-independent,
+times out — the scoring promise **rejects**, the conductor catches it, and no new scores are
+recorded. The policy's **age-based rung 3.5** and the **hard-cap floor** are probe-independent,
 so the budget invariant still holds over reducible content; the strategy just compacts by age
 instead of by attention (irreducible overflow is surfaced the same way either way).
 This is a first-class path, unit-tested, not an afterthought.
@@ -91,17 +105,20 @@ an already-applied fold or prunes an already-applied stratum's group, the conduc
 
 ## Double-gate graduation
 
-A unit descends to a stratum only when **both** gates hold for K consecutive compaction epochs
-(2K if it was ever warm): ① the probe temperature is cold, re-scored fresh, AND ② the agent did not
-`recall`/`unfold` it while it sat folded. Any re-warm resets the dwell clock.
+Ordinary graduation requires K distinct cold observations (2K if ever warm) while the unit is
+individually folded and the agent has not recalled or unfolded it. An epoch consumes at most one
+new observation per unit. A cached observation can still help rank folds but won't advance the
+streak twice. New scores are available to the decision only if they arrive by the final plan's
+cutoff; neither normal nor emergency compaction waits for them. Warming or agent touch resets
+the cold streak, but doesn't automatically reopen existing folds.
 
 ## Persistence
 
 After each commit (deferred off every hook path), the deep zone (strata + their LLM summary text)
-and graduation state (dwell + everWarm) are written atomically to
+and `everWarm` flags are written atomically to
 `<persistDir>/thermocline-state-<sessionKey>.json` (default `persistDir` = `~/.accordion/conductors`).
 On attach the state is restored and validated against the live block ids; any stratum whose members
-vanished is dropped.
+vanished is dropped. Cold streaks and probe scheduling history start fresh.
 
 ## How it launches (out of process)
 

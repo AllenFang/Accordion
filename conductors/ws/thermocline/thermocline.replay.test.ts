@@ -94,12 +94,14 @@ async function replay(Impl: Factory, messages: PiMessage[], delay: number) {
 	host.setBudget(budget);
 	host.setProtect(protect);
 	let step = 0;
-	const batches: { id: number; sentAt: number; deliveredAt: number | null; candidates: string[] }[] = [];
+	const batches: { id: number; sentAt: number; deliveredAt: number | null; candidates: string[]; previouslyScored: string[] }[] = [];
 	const inbox: (() => void)[] = [];
 	const versions = new Map<string, number>(); // batch most recently delivered for each scoring key
 	const scores = new Map<string, number>();
 	const scorer: Scorer = ({ candidates }) => new Promise((resolve) => {
-		const batch = { id: batches.length + 1, sentAt: step, deliveredAt: null as number | null, candidates: candidates.map((c) => c.id) };
+		const ids = candidates.map((c) => c.id);
+		const batch = { id: batches.length + 1, sentAt: step, deliveredAt: null as number | null,
+			candidates: ids, previouslyScored: ids.filter((id) => versions.has(id)) };
 		batches.push(batch);
 		if (delay === Infinity) return;
 		inbox.push(() => {
@@ -114,7 +116,7 @@ async function replay(Impl: Factory, messages: PiMessage[], delay: number) {
 			resolve(result);
 		});
 	});
-	const conductor = new Impl({ scorer, sessionKey: null });
+	const conductor = new Impl({ scorer, sessionKey: null, probeNow: () => step * 2_000 });
 	const internals = conductor as unknown as ProbeInternals;
 	const original = internals.commit.bind(internals);
 	const countedVersions = new Map<string, Set<number>>();
@@ -213,7 +215,9 @@ function overview(r: Replay) {
 	const committed = r.decisions.filter((e) => e.committed);
 	return { normalEpochs: committed.filter((e) => !e.emergency).length, emergencies: committed.filter((e) => e.emergency).length,
 		notCommitted: r.decisions.length - committed.length, coveredUnits: r.coveredUnits.length,
-		batches: r.batches.length, repeatedColdAdds: r.repeatAdds, groupChanges: routes,
+		batches: r.batches.length,
+		followUpScoresReturned: r.batches.reduce((n, b) => n + (b.deliveredAt != null ? b.previouslyScored.length : 0), 0),
+		repeatedColdAdds: r.repeatAdds, groupChanges: routes,
 		finalFolds: r.final.folded.length, finalGroups: r.final.groups.length,
 		finalGroupsDropped: r.final.groups.filter((g) => g.kind !== "summary").length,
 		finalDeepMembers: r.final.groups.reduce((n, g) => n + g.members.length, 0), live: r.final.live,
@@ -264,19 +268,19 @@ test("Thermocline replays recorded pi messages over multiple epochs without reus
 	expect(new Set(blocks.map((b) => b.id)).size).toBe(blocks.length);
 	expect(blocks.every((b) => isDurableId(b.id))).toBe(true);
 	// Tool calls in fixture data are NEVER executed, even on departure: only wire serialization runs.
-	const a1a = await replay(ThermoclineConductor, messages, probeDelay);
-	expect(a1a.outgoing).toHaveLength(messages.filter((m) => m.role === "assistant").length);
-	expect(a1a.decisions.filter((e) => e.committed && !e.emergency).length).toBeGreaterThan(1);
-	expect(a1a.decisions.some((e) => e.increments.length > 0)).toBe(true);
-	expect(a1a.coveredUnits.length).toBeGreaterThan(0);
-	expect(a1a.outgoing.every((w) => w.live <= budget)).toBe(true);
-	expect(a1a.repeatAdds).toBe(0);
-	expect(a1a.withoutEvidence).toBe(0);
+	const current = await replay(ThermoclineConductor, messages, probeDelay);
+	expect(current.outgoing).toHaveLength(messages.filter((m) => m.role === "assistant").length);
+	expect(current.decisions.filter((e) => e.committed && !e.emergency).length).toBeGreaterThan(1);
+	expect(current.decisions.some((e) => e.increments.length > 0)).toBe(true);
+	expect(current.coveredUnits.length).toBeGreaterThan(0);
+	expect(current.outgoing.every((w) => w.live <= budget)).toBe(true);
+	expect(current.repeatAdds).toBe(0);
+	expect(current.withoutEvidence).toBe(0);
 
 	const stalled = await replay(ThermoclineConductor, messages, Infinity);
 	expect(stalled.batches).toHaveLength(1);
 	expect(stalled.batches[0].deliveredAt).toBeNull();
-	expect(stalled.outgoing).toHaveLength(a1a.outgoing.length);
+	expect(stalled.outgoing).toHaveLength(current.outgoing.length);
 	expect(stalled.decisions.some((e) => e.committed && e.step > stalled.batches[0].sentAt && e.after < e.before)).toBe(true);
 	expect(stalled.outgoing.every((w) => w.live <= budget)).toBe(true);
 
@@ -284,11 +288,11 @@ test("Thermocline replays recorded pi messages over multiple epochs without reus
 	const reportPath = process.env.THERMOCLINE_REPLAY_REPORT;
 	if (ref || reportPath) {
 		const baseline = ref ? await replayBaseline(ref, messages) : undefined;
-		const comparison = baseline ? compare(baseline.result, a1a) : undefined;
-		const summary = { budget, protect, probeDelay, a1a: overview(a1a), stalled: overview(stalled),
+		const comparison = baseline ? compare(baseline.result, current) : undefined;
+		const summary = { budget, protect, probeDelay, current: overview(current), stalled: overview(stalled),
 			...(baseline && { baselineRef: baseline.sha, baseline: overview(baseline.result) }) };
 		const { matched, ...coverage } = comparison ?? { matched: [] };
 		console.log(JSON.stringify({ ...summary, ...coverage }, null, 2));
-		if (reportPath) writeFileSync(reportPath, JSON.stringify({ summary, comparison, a1a, stalled, baseline }, null, 2) + "\n");
+		if (reportPath) writeFileSync(reportPath, JSON.stringify({ summary, comparison, current, stalled, baseline }, null, 2) + "\n");
 	}
 });

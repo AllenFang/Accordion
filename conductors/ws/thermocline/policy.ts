@@ -357,7 +357,7 @@ export function updateGraduation(
 }
 
 /** A unit is "folded" for graduation purposes iff EVERY member renders folded in the view. */
-function isUnitFolded(u: Unit): boolean {
+export function isUnitFolded(u: Unit): boolean {
 	return u.blocks.every((b) => b.folded);
 }
 

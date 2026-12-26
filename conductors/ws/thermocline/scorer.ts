@@ -210,5 +210,6 @@ export function tailTextFromView(blocks: readonly { protected: boolean; text?: s
 		if (!b.protected) break;
 		if (b.text !== undefined) text = b.text + "\n" + text;
 	}
-	return text;
+	// Match the exact pre-tokenization tail sent to Python, including a partially kept block.
+	return capTailNewest(text, TAIL_CHAR_CAP);
 }

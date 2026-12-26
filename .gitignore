@@ -4,4 +4,7 @@ node_modules/
 app/.tmp-tauri-dev.*
 .DS_Store
 dist/
-.pi/
+/.pi/*
+!/.pi/skills/
+/.pi/skills/*
+!/.pi/skills/thermocline-replay/

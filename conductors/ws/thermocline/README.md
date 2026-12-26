@@ -69,7 +69,8 @@ Run `cd extension && node smoke-conductor.mjs --rescore` for the real runner and
 with a scripted subprocess. This checks dispatch and non-blocking compression, not Qwen quality
 or latency. The offline A/B replay is available via `THERMOCLINE_REPLAY_BASELINE=<trusted-local-ref>`
 when running `npm --prefix app test -- thermocline.replay.test.ts` from the repo root. The replay
-reports follow-up scores separately from applied folds.
+reports follow-up scores separately from applied folds. To replay an untracked local pi session
+with a scripted or real offline probe, see the [Thermocline replay skill](../../../.pi/skills/thermocline-replay/SKILL.md).
 
 ## Graceful degradation (mandatory)
 
